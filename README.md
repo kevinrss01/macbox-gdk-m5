@@ -1,4 +1,11 @@
-# MacBox GDK
+# MacBox GDK M5
+
+This fork of [srt54558/macbox-gdk](https://github.com/srt54558/macbox-gdk) is tuned and tested on Apple M5 Macs. The reference machine is a MacBook Pro M5 Max with a 40-core GPU and 64 GB of memory, on macOS 27.2. The `main` branch follows upstream `main` and adds the open upstream pull requests and local changes listed below. Fixes made here go back upstream as pull requests.
+
+| Change | Effect on M5 |
+| --- | --- |
+| Upstream [#108](https://github.com/srt54558/macbox-gdk/pull/108), [#113](https://github.com/srt54558/macbox-gdk/pull/113), [#114](https://github.com/srt54558/macbox-gdk/pull/114) and [#115](https://github.com/srt54558/macbox-gdk/pull/115) | Without them, the first 3D load hit GPU page faults and macOS revoked the title's GPU access ([#94](https://github.com/srt54558/macbox-gdk/issues/94)). With them, five sessions totalling about 16 minutes, two of them from empty caches, had no GPU error. |
+| `MACBOX_AUDIO_MUTE=1` and `./macbox.sh --mute` | Silences the title for unattended runs. Its audio keeps running, so audio timing stays measurable. |
 
 Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and Windows. Combines a PE32+ loader, console runtime libraries (`xgameruntime`, `d3d12_xs`, `dstorage`, `GameInput`, `XMem`, `XAudio2`/`XMA`), an RDNA2-to-DXIL shader recompiler, and a native Apple Metal backend (`MACBOX_GPU=metal`).
 
@@ -16,8 +23,8 @@ User-supplied, unencrypted executables only. This repository contains no game fi
 ### 1. Clone and build everything (one command)
 
 ```bash
-git clone https://github.com/srt54558/macbox-gdk.git
-cd macbox-gdk
+git clone https://github.com/kevinrss01/macbox-gdk-m5.git
+cd macbox-gdk-m5
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ```
 
