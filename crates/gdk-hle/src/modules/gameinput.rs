@@ -1425,7 +1425,7 @@ pub(crate) fn module() -> HleModule {
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -1847,12 +1847,28 @@ mod host {
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
     /// In every build, so that unattended runs can get past the title's
-    /// prompts; unset, it holds nothing.
+    /// prompts; unset, it holds nothing. `MACBOX_KEYS_FILE` adds the keys of
+    /// [`file_keys`].
     fn scripted() -> Vec<u8> {
-        type Script = (Instant, Vec<(Duration, u8, Duration)>);
-        static SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        static SCRIPT: LazyLock<(Instant, Script)> = LazyLock::new(|| {
             let list = std::env::var("MACBOX_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
+            (Instant::now(), parse_script(&list))
+        });
+        let (start, keys) = &*SCRIPT;
+        let mut down: Vec<u8> = held_at(keys, start.elapsed()).collect();
+        down.extend(file_keys());
+        down
+    }
+
+    /// Scripted keys: when each is pressed after the script starts, the key,
+    /// and how long it is held.
+    type Script = Vec<(Duration, u8, Duration)>;
+
+    /// Reads `<seconds>:<key>[:<held seconds>]` entries separated by commas
+    /// or new lines, leaving out the ones it cannot read.
+    fn parse_script(list: &str) -> Script {
+        list.split([',', '\n'])
+            .filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
                 let (key, held) = match key.split_once(':') {
                     Some((key, held)) => (
@@ -1867,15 +1883,57 @@ mod host {
                     vk,
                     held,
                 ))
-            });
-            (Instant::now(), keys.collect())
-        });
-        let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(at, _, held)| (at..at + held).contains(&now))
-            .map(|&(_, vk, _)| vk)
+            })
             .collect()
+    }
+
+    /// The keys `script` holds `elapsed` after it starts.
+    fn held_at(script: &Script, elapsed: Duration) -> impl Iterator<Item = u8> + '_ {
+        script
+            .iter()
+            .filter(move |&&(at, _, held)| (at..at + held).contains(&elapsed))
+            .map(|&(_, vk, _)| vk)
+    }
+
+    /// Debugging aid: `MACBOX_KEYS_FILE=<path>` holds keys written to that
+    /// file in the `MACBOX_KEYS` format, timed from when the file was first
+    /// read or last changed, so a test driver can send keys to a running
+    /// title without focusing its window. The file is looked at every 100 ms.
+    fn file_keys() -> Vec<u8> {
+        struct FileScript {
+            checked: Instant,
+            modified: Option<SystemTime>,
+            start: Instant,
+            keys: Script,
+        }
+        static PATH: LazyLock<Option<String>> =
+            LazyLock::new(|| std::env::var("MACBOX_KEYS_FILE").ok());
+        static STATE: Mutex<Option<FileScript>> = Mutex::new(None);
+        let Some(path) = PATH.as_deref() else {
+            return Vec::new();
+        };
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = state
+            .as_ref()
+            .is_none_or(|script| script.checked.elapsed() >= Duration::from_millis(100));
+        if due {
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            match state.as_mut() {
+                Some(script) if script.modified == modified => script.checked = Instant::now(),
+                _ => {
+                    *state = Some(FileScript {
+                        checked: Instant::now(),
+                        modified,
+                        start: Instant::now(),
+                        keys: parse_script(&std::fs::read_to_string(path).unwrap_or_default()),
+                    });
+                }
+            }
+        }
+        state
+            .as_ref()
+            .map(|script| held_at(&script.keys, script.start.elapsed()).collect())
+            .unwrap_or_default()
     }
 
     /// Returns the foreground window if it belongs to our process.
