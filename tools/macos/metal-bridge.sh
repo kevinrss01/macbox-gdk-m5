@@ -1943,9 +1943,11 @@ static NTSTATUS make_layer(void *p)
     return 0;
 }
 
-// The present pass: a full-screen triangle that samples the plane at the
-// nearest texel centre for each drawable pixel (composite.rs's rule), plus
-// an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
+// The present pass: a full-screen triangle that samples the plane for each
+// drawable pixel, with Catmull-Rom where the drawable is larger than the
+// plane and bilinear filtering elsewhere (MACBOX_PRESENT_FILTER=linear:
+// bilinear everywhere), plus an optional live FPS HUD pill (disable with
+// MACBOX_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
 struct fps_hud_uniform {
     float rect[4];
@@ -1962,7 +1964,37 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    V v; v.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
     "}\n"
+    "// Catmull-Rom from nine bilinear taps: on each axis the two middle\n"
+    "// texels share one tap placed by their weights.\n"
+    "static float3 catmull_rom(texture2d<float> plane, sampler s, float2 uv) {\n"
+    "    float2 size = float2(plane.get_width(), plane.get_height());\n"
+    "    float2 p1 = floor(uv * size - 0.5) + 0.5;\n"
+    "    float2 f = uv * size - p1;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2;\n"
+    "    float2 t0 = (p1 - 1.0) / size;\n"
+    "    float2 t12 = (p1 + w2 / w12) / size;\n"
+    "    float2 t3 = (p1 + 2.0) / size;\n"
+    "    float rows[3] = { t0.y, t12.y, t3.y };\n"
+    "    float row_weights[3] = { w0.y, w12.y, w3.y };\n"
+    "    float3 c = 0;\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "        c += (plane.sample(s, float2(t0.x, rows[i])).rgb * w0.x\n"
+    "            + plane.sample(s, float2(t12.x, rows[i])).rgb * w12.x\n"
+    "            + plane.sample(s, float2(t3.x, rows[i])).rgb * w3.x) * row_weights[i];\n"
+    "    }\n"
+    "    return saturate(c);\n"
+    "}\n"
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float texels_per_pixel = abs(dfdx(v.uv.x)) * plane.get_width();\n"
+    "    if (texels_per_pixel < 1.0) return float4(catmull_rom(plane, s, v.uv), 1);\n"
+    "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    "fragment float4 present_fragment_linear(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
     "}\n"
@@ -2300,7 +2332,9 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
-    d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
+    const char *filter = getenv("MACBOX_PRESENT_FILTER");
+    NSString *present = (filter && strcmp(filter, "linear") == 0) ? @"present_fragment_linear" : @"present_fragment";
+    d.fragmentFunction = [library newFunctionWithName:present];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
