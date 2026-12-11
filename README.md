@@ -6,6 +6,9 @@ This fork of [srt54558/macbox-gdk](https://github.com/srt54558/macbox-gdk) is tu
 | --- | --- |
 | Upstream [#108](https://github.com/srt54558/macbox-gdk/pull/108), [#113](https://github.com/srt54558/macbox-gdk/pull/113), [#114](https://github.com/srt54558/macbox-gdk/pull/114) and [#115](https://github.com/srt54558/macbox-gdk/pull/115) | Without them, the first 3D load hit GPU page faults and macOS revoked the title's GPU access ([#94](https://github.com/srt54558/macbox-gdk/issues/94)). With them, five sessions totalling about 16 minutes, two of them from empty caches, had no GPU error. |
 | `MACBOX_AUDIO_MUTE=1` and `./macbox.sh --mute` | Silences the title for unattended runs. Its audio keeps running, so audio timing stays measurable. |
+| Upstream [#122](https://github.com/srt54558/macbox-gdk/pull/122) | On M5, `gpuarchiver` refuses to pack a saved pipeline archive again (`expecting 'fragment' stage`), so every pipeline compiled after an archive's first save was lost and compiled again at the next start. With #122, archive saves stopped failing, against 8 to 22 failures per session before. |
+| Upstream [#101](https://github.com/srt54558/macbox-gdk/pull/101) | Keeps a larger texture staging pool when Metal's working set is above 16 GiB, as on every M5 Max. |
+| `MACBOX_KEYS_FILE=<path>` | Reads scripted keys from a file while the title runs, so a test script can drive it without focusing its window. |
 
 Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and Windows. Combines a PE32+ loader, console runtime libraries (`xgameruntime`, `d3d12_xs`, `dstorage`, `GameInput`, `XMem`, `XAudio2`/`XMA`), an RDNA2-to-DXIL shader recompiler, and a native Apple Metal backend (`MACBOX_GPU=metal`).
 
