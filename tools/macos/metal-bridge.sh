@@ -1269,12 +1269,13 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
 {
     if (gpu_dead()) return;
     os_unfair_lock_lock(&residency_lock);
+    int req_r = 0, req_rw = 0, req_rr = 0;
     if (residency_added || residency_wraps_added || residency_recent_added) {
         u64 n = 0;
         if (residency_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency commit];
-            if (residency_detach) [residency requestResidency];
+            if (residency_detach) { [residency requestResidency]; req_r = 1; }
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1287,7 +1288,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (residency_wraps_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency_wraps commit];
-            if (residency_detach) [residency_wraps requestResidency];
+            if (residency_detach) { [residency_wraps requestResidency]; req_rw = 1; }
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1300,7 +1301,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (residency_recent_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency_recent commit];
-            if (residency_detach) [residency_recent requestResidency];
+            if (residency_detach) { [residency_recent requestResidency]; req_rr = 1; }
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1311,6 +1312,62 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
             n++;
         }
         if (measure && cnt_out) *cnt_out += n;
+    }
+    // Detached residency sets (`requestResidency` without queue attachment) can
+    // lapse after ~2 s without a refresh. Enforce the `residency_keep_ns`
+    // keepalive on submissions as well as on present so headless workloads and
+    // >2 s CPU stalls stay resident even when eager commits cleared `*_added`.
+    if (residency_detach && residency_keep_ns > 0) {
+        u64 now = now_ns();
+        if (now - residency_last_keep_ns >= residency_keep_ns) {
+            residency_last_keep_ns = now;
+            if (residency && !req_r) [residency requestResidency];
+            if (residency_wraps && !req_rw) [residency_wraps requestResidency];
+            if (residency_recent && !req_rr) [residency_recent requestResidency];
+            if (residency_rt) [residency_rt requestResidency];
+        }
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static int eager_residency_commit_on(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("MACBOX_METAL_EAGER_RESIDENCY_COMMIT");
+        cached = !(v && strcmp(v, "0") == 0);
+    }
+    return cached;
+}
+
+static void commit_residency_recent_now(void)
+{
+    if (gpu_dead() || !eager_residency_commit_on()) return;
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_recent_added && residency_recent) {
+        [residency_recent commit];
+        if (residency_detach) [residency_recent requestResidency];
+        residency_recent_added = 0;
+        residency_recent_removed = 0;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static void commit_residency_added_now(void)
+{
+    if (gpu_dead() || !eager_residency_commit_on()) return;
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_recent_added && residency_recent) {
+        [residency_recent commit];
+        if (residency_detach) [residency_recent requestResidency];
+        residency_recent_added = 0;
+        residency_recent_removed = 0;
+    }
+    if (residency_added && residency) {
+        [residency commit];
+        if (residency_detach) [residency requestResidency];
+        residency_added = 0;
+        residency_removed = 0;
     }
     os_unfair_lock_unlock(&residency_lock);
 }
@@ -3998,6 +4055,10 @@ static NTSTATUS wrap(void *p)
         // `make_resident_wrap` until GPU work first touches this slice.
         if (!(a->flags & 1)) {
             make_resident_wrap(b);
+            // Commit `residency_recent` before returning `b.gpuAddress` so live
+            // in-flight shaders reading shared page tables / descriptor heaps
+            // never dereference an uncommitted allocation.
+            commit_residency_recent_now();
         }
         atomic_fetch_add(&res_wrap_cnt, 1);
         atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
@@ -4017,13 +4078,14 @@ static NTSTATUS release_handle(void *p)
     struct release_args *a = p;
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
-        // Texture views have their own indirect resource IDs. Keep their
-        // residency lifetime separate from the parent's allocation counters.
+        // Texture views (mip, slice and typed buffer views) have their own
+        // indirect resource IDs, so each holds its own residency entry.
+        // Heap-backed resources stay resident via their owning MTLHeap.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
         id<MTLTexture> texture = [object conformsToProtocol:@protocol(MTLTexture)] ? object : nil;
-        if (texture.parentTexture) {
+        if (texture.parentTexture || texture.buffer) {
             unmake_resident(texture);
-        } else if (!from_heap && !texture.buffer && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+        } else if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             u64 sz = (u64)[(id<MTLAllocation>)object allocatedSize];
             int is_wrap = 0;
             if ([object conformsToProtocol:@protocol(MTLTexture)]) {

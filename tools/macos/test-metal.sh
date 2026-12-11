@@ -44,8 +44,8 @@ if ! tools/macos/test-wine.sh -p gdk-gpu --lib metal:: -- --test-threads=1 --noc
     exit 1
 fi
 cat "$log"
-if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok. 139 passed; 0 failed; 0 ignored;' "$log"; then
-    echo "The complete set of 139 Metal tests must run without skips." >&2
+if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok. 141 passed; 0 failed; 0 ignored;' "$log"; then
+    echo "The complete set of 141 Metal tests must run without skips." >&2
     exit 1
 fi
 # The temporal tests pass on spatial too, and two frames are too few to reach
@@ -69,5 +69,18 @@ fi
 cat "$log"
 if grep -q -e 'SKIPPED' -e 'Invalid Metal usage' "$log" || ! grep -q '^test result: ok\. 1 passed;' "$log"; then
     echo "The indirect mip-view test must pass under Metal Shader Validation." >&2
+    exit 1
+fi
+# Indirectly bound typed-buffer views can still return the right bytes by
+# chance without residency; Shader Validation checks the GPU was told.
+if ! MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_DEFAULT_STATE=all MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
+    MACBOX_METAL_PER_CB_RESIDENCY=0 MACBOX_METAL_RESIDENCY_DETACH=0 \
+    tools/macos/test-wine.sh -p gdk-gpu --lib metal::tests::indirectly_bound_buffer_view_reads_value -- --test-threads=1 --nocapture >"$log" 2>&1; then
+    cat "$log"
+    exit 1
+fi
+cat "$log"
+if grep -q -e 'SKIPPED' -e 'Invalid Metal usage' "$log" || ! grep -q '^test result: ok\. 1 passed;' "$log"; then
+    echo "The indirect buffer view test must pass under Metal Shader Validation." >&2
     exit 1
 fi
