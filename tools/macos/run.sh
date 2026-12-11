@@ -164,6 +164,9 @@ d MACBOX_VIEW_INLINE all
 d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc
+# One pad that is always there, fed by the keyboard and every controller: a
+# controller plugged in while the title runs works at once.
+d MACBOX_ONE_PAD 1
 d MACBOX_TEXTURE_BACK 1
 # Decommit freed mimalloc arenas promptly under Wine so multi-thread bursts
 # (shader translation, descriptor sync, streaming) do not retain gigabytes of
