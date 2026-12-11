@@ -40,6 +40,7 @@ Display & Upscaling:
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
   --fps-hud | --no-fps-hud        Toggle in-window FPS/RAM HUD (MACBOX_FPS_HUD)
+  --mute | --no-mute              Keep the title's audio running but play none of it (MACBOX_AUDIO_MUTE)
 
 Memory & Textures:
   --max-tex-dim <px>              Cap streamed compressed texture dim: 0 (off), 128, 256, 512, 1024
@@ -163,6 +164,7 @@ ENV_FULLSCREEN=""
 ENV_RETINA=""
 ENV_FG=""
 ENV_HUD=""
+ENV_AUDIO_MUTE=""
 ENV_MAX_TEX_DIM=""
 ENV_SPILL_SHADERS=""
 ENV_LAZY_CPU_WRAPS=""
@@ -380,6 +382,10 @@ while [ $# -gt 0 ]; do
             ENV_HUD="1"; shift ;;
         --no-fps-hud)
             ENV_HUD="0"; shift ;;
+        --mute)
+            ENV_AUDIO_MUTE="1"; shift ;;
+        --no-mute)
+            ENV_AUDIO_MUTE="0"; shift ;;
         --max-tex-dim)
             require_val "$@"; ENV_MAX_TEX_DIM="$2"; shift 2 ;;
         --max-tex-dim=*)
@@ -540,6 +546,7 @@ export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
 # The Metal bridge reads MACBOX_METAL_FPS_OVERLAY; MACBOX_FPS_HUD alone is not read.
 export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
+export_if_set MACBOX_AUDIO_MUTE "$ENV_AUDIO_MUTE"
 export_if_set MACBOX_METAL_MAX_TEX_DIM "$ENV_MAX_TEX_DIM"
 export_if_set MACBOX_SPILL_SHADERS "$ENV_SPILL_SHADERS"
 export_if_set MACBOX_METAL_LAZY_CPU_WRAPS "$ENV_LAZY_CPU_WRAPS"

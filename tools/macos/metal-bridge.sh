@@ -46,6 +46,7 @@ cat <<'OBJC'
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
+#import <CoreAudio/CoreAudio.h>
 #import <GameController/GameController.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
@@ -1462,6 +1463,26 @@ static NTSTATUS init(void *p)
             init_cache(a->cache, a->archive_write != 0);
             os_health_init();
             mfx_fg_init();
+            // MACBOX_AUDIO_MUTE=1: the title's audio keeps running (mixing,
+            // decoding and their timing are unchanged) but macOS plays none of
+            // this process's output, for unattended and benchmark runs.
+            const char *mute = getenv("MACBOX_AUDIO_MUTE");
+            if (mute && strcmp(mute, "1") == 0) {
+                UInt32 audible = 0;
+                AudioObjectPropertyAddress audible_address = {
+                    kAudioHardwarePropertyProcessIsAudible,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain,
+                };
+                OSStatus muted = AudioObjectSetPropertyData(kAudioObjectSystemObject, &audible_address,
+                                                            0, NULL, sizeof(audible), &audible);
+                if (muted == noErr) {
+                    fprintf(stderr, "macbox_metal: MACBOX_AUDIO_MUTE=1: this process's audio is muted\n");
+                } else {
+                    fprintf(stderr, "macbox_metal: MACBOX_AUDIO_MUTE=1: macOS refused to mute this process (OSStatus %d)\n",
+                            (int)muted);
+                }
+            }
         }
         if (!device || !queue || !event || !fence || !residency || !residency_wraps || !residency_recent) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -5903,7 +5924,8 @@ OBJC
 sh "$(dirname "$0")/metal-bridge-submit.sh"
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController \
+    -framework CoreAudio
 codesign -s - -f "$so_tmp" 2>/dev/null
 
 "$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
