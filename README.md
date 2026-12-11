@@ -10,6 +10,15 @@ This fork of [srt54558/macbox-gdk](https://github.com/srt54558/macbox-gdk) is tu
 | Upstream [#101](https://github.com/srt54558/macbox-gdk/pull/101) | Keeps a larger texture staging pool when Metal's working set is above 16 GiB, as on every M5 Max. |
 | `MACBOX_KEYS_FILE=<path>` | Reads scripted keys from a file while the title runs, so a test script can drive it without focusing its window. |
 
+### Measured on an M5 Max
+
+Measured with an open-world Series X title, warm shader and Metal caches, and everyday apps left open.
+
+- **Series S profile** (`--preset high --rt-compress --retina`): 28 to 30 fps in most scenes, 25 to 30 ms of GPU time a frame, 20 to 25 GiB of memory. This is the recommended profile.
+- **Series X profile** (`--preset quality --retina`): 19 to 23 fps, 41 to 50 ms of GPU time a frame, spread over several hundred compute pipelines, none above 2.3 ms. With all textures, resident memory reached 30 to 47 GiB and put macOS under memory pressure. Hardware ray tracing (#153, #163 and #173, also on another M5 Max integration branch) faulted on the GPU about a minute into 3D, in every run tried.
+- **Frame generation** (`--fg`): works only in the Series S profile, where the title upscales through FidelityFX. It shows about 60 frames a second for 30 rendered. Shadows and lighting changes move at the rendered rate, because motion vectors do not carry them.
+- **Hitches**: three alternating runs each against [macbox-gdk-neonframes](https://github.com/Stefan2142/macbox-gdk-neonframes), same save and scripted input, Series S with frame generation: 1.8 against 4.9 frames over 100 ms a minute, 1.5 against 1.3 over 150 ms a minute, 248 against 264 ms for the worst frame (medians).
+
 Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and Windows. Combines a PE32+ loader, console runtime libraries (`xgameruntime`, `d3d12_xs`, `dstorage`, `GameInput`, `XMem`, `XAudio2`/`XMA`), an RDNA2-to-DXIL shader recompiler, and a native Apple Metal backend (`MACBOX_GPU=metal`).
 
 User-supplied, unencrypted executables only. This repository contains no game files, keys, screenshots, title-specific patches, or DRM bypasses.
