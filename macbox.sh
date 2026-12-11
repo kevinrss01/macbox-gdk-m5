@@ -523,7 +523,7 @@ if [ "$AUTO_PRESET" -eq 1 ]; then
 else
     echo "macbox: using preset '$PRESET'"
 fi
-echo "macbox: controls: click window to capture mouse, F8 to release, WASD move, Space jump, Shift sprint"
+echo "macbox: controls: click window to capture mouse, F8 to release, WASD move, Space jump, Shift sprint, M sound on/off"
 
 export_if_set() {
     if [ -n "$2" ]; then

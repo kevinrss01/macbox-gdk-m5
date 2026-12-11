@@ -1375,6 +1375,28 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 
 static void mfx_fg_init(void);
 
+// Whether macOS plays this process's sound (kAudioHardwarePropertyProcessIsAudible):
+// MACBOX_AUDIO_MUTE=1 starts with it off, and the M key turns it off and on.
+// The title's audio keeps running either way, so its timing is unchanged.
+static _Atomic int title_audible = 1;
+static void set_title_audible(int audible, const char *why)
+{
+    UInt32 value = audible ? 1 : 0;
+    AudioObjectPropertyAddress address = {
+        kAudioHardwarePropertyProcessIsAudible,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    OSStatus status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, sizeof(value), &value);
+    if (status == noErr) {
+        atomic_store(&title_audible, audible);
+        fprintf(stderr, "macbox_metal: sound %s (%s)\n", audible ? "on" : "off", why);
+    } else {
+        fprintf(stderr, "macbox_metal: macOS refused to turn this process's sound %s (%s, OSStatus %d)\n",
+                audible ? "on" : "off", why, (int)status);
+    }
+}
+
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
@@ -1448,26 +1470,10 @@ static NTSTATUS init(void *p)
             init_cache(a->cache, a->archive_write != 0);
             os_health_init();
             mfx_fg_init();
-            // MACBOX_AUDIO_MUTE=1: the title's audio keeps running (mixing,
-            // decoding and their timing are unchanged) but macOS plays none of
-            // this process's output, for unattended and benchmark runs.
+            // MACBOX_AUDIO_MUTE=1: macOS plays none of the title's sound, for
+            // unattended and benchmark runs, until the M key turns it on.
             const char *mute = getenv("MACBOX_AUDIO_MUTE");
-            if (mute && strcmp(mute, "1") == 0) {
-                UInt32 audible = 0;
-                AudioObjectPropertyAddress audible_address = {
-                    kAudioHardwarePropertyProcessIsAudible,
-                    kAudioObjectPropertyScopeGlobal,
-                    kAudioObjectPropertyElementMain,
-                };
-                OSStatus muted = AudioObjectSetPropertyData(kAudioObjectSystemObject, &audible_address,
-                                                            0, NULL, sizeof(audible), &audible);
-                if (muted == noErr) {
-                    fprintf(stderr, "macbox_metal: MACBOX_AUDIO_MUTE=1: this process's audio is muted\n");
-                } else {
-                    fprintf(stderr, "macbox_metal: MACBOX_AUDIO_MUTE=1: macOS refused to mute this process (OSStatus %d)\n",
-                            (int)muted);
-                }
-            }
+            if (mute && strcmp(mute, "1") == 0) set_title_audible(0, "MACBOX_AUDIO_MUTE=1");
         }
         if (!device || !queue || !event || !queue_order_event || !fence || !residency || !residency_wraps || !residency_recent) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -1794,6 +1800,14 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskSwipe
         | NSEventMaskKeyDown;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        // M turns the title's sound off and on, once per press; the title
+        // sees neither the key nor its repeats.
+        if (event.type == NSEventTypeKeyDown
+            && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))
+            && [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"m"]) {
+            if (!event.isARepeat) set_title_audible(!atomic_load(&title_audible), "M key");
+            return nil;
+        }
         if (!mouse_pad_enabled()) return event;
         NSWindow *gw = mouse_resolve_window_main();
         NSEventType type = event.type;
