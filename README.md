@@ -10,6 +10,7 @@ This fork of [srt54558/macbox-gdk](https://github.com/srt54558/macbox-gdk) is tu
 | Upstream [#101](https://github.com/srt54558/macbox-gdk/pull/101) | Keeps a larger texture staging pool when Metal's working set is above 16 GiB, as on every M5 Max. |
 | `MACBOX_KEYS_FILE=<path>` | Reads scripted keys from a file while the title runs, so a test script can drive it without focusing its window. |
 | Wine `mmdevapi-spatial-stream-release.patch` | A title that reopens its spatial audio output used to leave the old stream and its `audio_client_timer` thread running each time. After an hour of play about 4,500 such threads, each waking every 10 ms, kept 74% of the CPU in the kernel and the frame rate fell to about 15. The stream and its timer now stop when the title releases it. |
+| Catmull-Rom present filter (`MACBOX_PRESENT_FILTER=linear` turns it off) | A Series S frame (1920x1080) shown in a Retina window (3200x1800 on a 16-inch MacBook Pro) was stretched with bilinear filtering. It is now drawn with Catmull-Rom wherever the window is larger than the frame: on a static scene, edge contrast (mean Laplacian) rises about 20% at no measurable cost. |
 
 ### Measured on an M5 Max
 
