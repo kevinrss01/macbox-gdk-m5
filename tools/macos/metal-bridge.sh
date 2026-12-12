@@ -164,6 +164,40 @@ static int bump_shared_event(id<MTLSharedEvent> ev, u64 target)
     os_unfair_lock_unlock(&shared_event_lock);
     return bumped;
 }
+// Command buffers on `queue` wait for the one before through
+// `queue_order_fast`, a plain MTLEvent: a wait on the MTLSharedEvent leaves
+// the GPU idle between command buffers (about 75 us each), a wait on a
+// plain event does not. Both are signalled. A plain event cannot be set from
+// the CPU, so a command buffer that faults releases its waiters through a
+// command buffer on `order_recovery_queue`, and from then on the waits use
+// `queue_order_event`. `MACBOX_METAL_SHARED_ORDER=1` waits on it always.
+static id<MTLEvent> queue_order_fast;
+static id<MTLCommandQueue> order_recovery_queue;
+static _Atomic int order_fault_seen;
+static inline void order_wait(id<MTLCommandBuffer> cb, u64 seq)
+{
+    if (queue_order_fast && !atomic_load_explicit(&order_fault_seen, memory_order_acquire))
+        [cb encodeWaitForEvent:queue_order_fast value:seq];
+    else
+        [cb encodeWaitForEvent:queue_order_event value:seq];
+}
+static inline void order_signal(id<MTLCommandBuffer> cb, u64 seq)
+{
+    if (queue_order_fast) [cb encodeSignalEvent:queue_order_fast value:seq];
+    [cb encodeSignalEvent:queue_order_event value:seq];
+}
+static int order_release(u64 seq)
+{
+    int bumped = bump_shared_event(queue_order_event, seq);
+    if (!queue_order_fast) return bumped;
+    atomic_store_explicit(&order_fault_seen, 1, memory_order_release);
+    u64 top = queue_order_seq > seq ? queue_order_seq : seq;
+    id<MTLCommandBuffer> r = [order_recovery_queue commandBuffer];
+    if (!r) return bumped;
+    [r encodeSignalEvent:queue_order_fast value:top];
+    [r commit];
+    return bumped;
+}
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
 static void gpu_error(NSError *e)
 {
@@ -1556,6 +1590,12 @@ static NTSTATUS init(void *p)
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             queue_order_event = [device newSharedEvent];
+            const char *so = getenv("MACBOX_METAL_SHARED_ORDER");
+            if (!(so && so[0] == '1')) {
+                queue_order_fast = [device newEvent];
+                order_recovery_queue = [device newCommandQueue];
+                if (!order_recovery_queue) queue_order_fast = nil;
+            }
             const char *ac = getenv("MACBOX_METAL_ASYNC_COMPUTE");
             async_compute_on = (ac && strcmp(ac, "1") == 0);
             if (async_compute_on) {
@@ -5039,14 +5079,14 @@ static int fg_schedule_frame(struct fg_frame frame)
     frame.prev_committed = last_commit_at;
     last_commit_at = frame.committed;
     [gate encodeWaitForEvent:fg_release_ev value:release];
-    [gate encodeSignalEvent:queue_order_event value:qseq];
+    order_signal(gate, qseq);
     [gate addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status == MTLCommandBufferStatusError) {
             fg_frame_error(done);
             [fg_release_ev notifyListener:fg_listener atValue:release block:^(id<MTLSharedEvent> ev, u64 value) {
                 (void)ev;
                 (void)value;
-                bump_shared_event(queue_order_event, qseq);
+                order_release(qseq);
             }];
         }
     }];
@@ -5210,7 +5250,7 @@ static NTSTATUS present(void *p)
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1 + 0.5 * f, 0.25, 0.6 - 0.5 * f, 1.0);
         }
-        if (queue_order_seq > 0) [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
+        if (queue_order_seq > 0) order_wait(commands, queue_order_seq);
         fg_wait_for_input_reads(commands);
         if (ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq)
             [commands encodeWaitForEvent:ap_done_ev value:ap_done_seq];
@@ -5248,7 +5288,7 @@ static NTSTATUS present(void *p)
         render_barrier_pending = 0;
         [encoder endEncoding];
         u64 pres_qseq = queue_order_event ? ++queue_order_seq : 0;
-        if (pres_qseq > 0) [commands encodeSignalEvent:queue_order_event value:pres_qseq];
+        if (pres_qseq > 0) order_signal(commands, pres_qseq);
         int st_on = stats_enabled();
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
@@ -5259,7 +5299,7 @@ static NTSTATUS present(void *p)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
                 gpu_error(done.error);
-                if (pres_qseq > 0) bump_shared_event(queue_order_event, pres_qseq);
+                if (pres_qseq > 0) order_release(pres_qseq);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4) {
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
