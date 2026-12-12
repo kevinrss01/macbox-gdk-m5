@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 37;
+pub(crate) const ABI: u64 = 38;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +61,8 @@ pub(crate) enum Call {
     HostMemory = 29,
     #[cfg(test)]
     FgPresentProbe = 30,
+    #[cfg(test)]
+    FgFlowProbe = 31,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit
@@ -107,6 +109,26 @@ pub(crate) struct HostMemoryArgs {
     pub(crate) compressor: u64,
     pub(crate) has_swap: u64,
     pub(crate) swap: u64,
+}
+
+/// Runs the frame-interpolation motion estimate on a synthetic scene
+/// (`fg_flow_probe`): `mode` 0 moves a whole pattern by (`shift_x`, `shift_y`),
+/// `mode` 1 moves a square over a still background, `mode` 2 adds an unmatched
+/// patch, and `mode` 3 adds thin strands to the square.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FgFlowProbeArgs {
+    pub(crate) shift_x: i64,
+    pub(crate) shift_y: i64,
+    pub(crate) mode: u64,
+    pub(crate) ok: u64,
+    pub(crate) mv_x: f32,
+    pub(crate) mv_y: f32,
+    pub(crate) good: f32,
+    pub(crate) bg_good: f32,
+    pub(crate) wake_good: f32,
+    pub(crate) pad: [f32; 3],
 }
 
 /// Puts a wrap handle in (`resident = 1`) or takes it out (`resident = 0`) of

@@ -5607,12 +5607,62 @@ fn bridge_host_memory_returns_macos_counts() {
 }
 
 #[test]
+fn fg_flow_recovers_a_known_shift() {
+    let Some(m) = bridge("fg_flow_recovers_a_known_shift") else { return };
+    for (dx, dy) in [(0i64, 0i64), (7, -5), (-18, 11)] {
+        let (mx, my, good) = m.fg_flow_probe(dx, dy).expect("bridge fg_flow_probe");
+        assert!(good > 0.9, "shift ({dx}, {dy}): only {good} of interior vectors match, mean ({mx}, {my})");
+        assert!((mx + dx as f32).abs() < 0.5 && (my + dy as f32).abs() < 0.5, "shift ({dx}, {dy}): mean vector ({mx}, {my})");
+    }
+}
+
+#[test]
+fn fg_flow_keeps_a_still_background_around_a_moving_square() {
+    let Some(m) = bridge("fg_flow_keeps_a_still_background_around_a_moving_square") else { return };
+    for (dx, dy) in [(20i64, -12i64), (-14, 9)] {
+        let r = m.fg_flow_probe_square(dx, dy, false).expect("bridge fg_flow_probe");
+        eprintln!("fg flow square shift ({dx}, {dy}): {r:?}, wake still {:.3}", r.wake_good);
+        assert!(r.square_good > 0.9, "shift ({dx}, {dy}): only {} of square vectors match, mean {:?}", r.square_good, r.mean);
+        assert!(
+            (r.mean.0 + dx as f32).abs() < 0.5 && (r.mean.1 + dy as f32).abs() < 0.5,
+            "shift ({dx}, {dy}): square mean vector {:?}",
+            r.mean
+        );
+        assert!(r.background_good > 0.95, "shift ({dx}, {dy}): background moved, {} still", r.background_good);
+        // The uncovered wake has no match in the previous frame; its vectors
+        // must not smear the square's motion into it.
+        assert!(r.wake_good > 0.45, "shift ({dx}, {dy}): wake smeared, only {} still", r.wake_good);
+    }
+}
+
+#[test]
+fn fg_flow_keeps_thin_foreground_strands_distinct_from_the_background() {
+    let Some(m) = bridge("fg_flow_keeps_thin_foreground_strands_distinct_from_the_background") else { return };
+    for (dx, dy, strands, gaps) in [(5, 0, 0.40, 0.73), (8, 3, 0.12, 0.85)] {
+        let r = m.fg_flow_probe_square(dx, dy, true).expect("bridge fg_flow_probe");
+        eprintln!("fg flow strand shift ({dx}, {dy}): {r:?}");
+        assert!(r.square_good >= strands, "shift ({dx}, {dy}): only {} of strand vectors track the foreground", r.square_good);
+        assert!(r.background_good >= gaps, "shift ({dx}, {dy}): only {} of gap vectors stay still", r.background_good);
+    }
+}
+
+#[test]
+fn fg_flow_replaces_outlier_vectors_in_an_unmatched_patch() {
+    let Some(m) = bridge("fg_flow_replaces_outlier_vectors_in_an_unmatched_patch") else { return };
+    for (dx, dy) in [(7i64, -5i64), (-18, 11)] {
+        let (mx, my, good) = m.fg_flow_probe_noise_patch(dx, dy).expect("bridge fg_flow_probe");
+        eprintln!("fg flow noise patch shift ({dx}, {dy}): good {good:.3}, mean ({mx}, {my})");
+        assert!(good > 0.9, "shift ({dx}, {dy}): only {good} of patch vectors follow the surroundings, mean ({mx}, {my})");
+    }
+}
+
+#[test]
 fn fg_present_orders_fallback_writes_and_prefers_the_title_snapshot() {
     let Some(m) = bridge("fg_present_orders_fallback_writes_and_prefers_the_title_snapshot") else { return };
-    // SAFETY: the entry writes three u64 results and retains no pointers.
-    let mut results = [0u64; 3];
+    // SAFETY: the entry writes four u64 results and retains no pointers.
+    let mut results = [0u64; 4];
     unsafe { m.bridge.call(bridge::Call::FgPresentProbe, &mut results) };
-    let [snapshot_ok, seed_ok, interpolation_ok] = results;
+    let [snapshot_ok, seed_ok, interpolation_ok, mark_ok] = results;
     assert_ne!(snapshot_ok & 1, 0, "frame snapshot priority or producer reset failed");
     assert_ne!(snapshot_ok & 2, 0, "an A/B/A interpolator sequence reused history");
     assert_ne!(snapshot_ok & 4, 0, "a failed stage did not show the original world and reseed");
@@ -5620,4 +5670,5 @@ fn fg_present_orders_fallback_writes_and_prefers_the_title_snapshot() {
     assert_ne!(interpolation_ok & 1, 0, "interpolation output write did not wait for the worker read");
     assert_ne!(interpolation_ok & 2, 0, "a dropped job released an earlier generated frame read");
     assert_ne!(interpolation_ok & 4, 0, "a partial routed batch lost the auxiliary read dependency");
+    assert_eq!(mark_ok, 1, "generated-frame marker was not exactly the top-left square");
 }

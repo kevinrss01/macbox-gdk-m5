@@ -332,6 +332,18 @@ pub(crate) struct Object {
     pub(crate) resource_id: u64,
 }
 
+/// What `Metal::fg_flow_probe_square` measured: the mean vector and the share
+/// of correct vectors inside the moving square, the share of still background
+/// kept at zero, and the share of the uncovered wake kept at zero.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FgFlowSquare {
+    pub(crate) mean: (f32, f32),
+    pub(crate) square_good: f32,
+    pub(crate) background_good: f32,
+    pub(crate) wake_good: f32,
+}
+
 impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
@@ -460,6 +472,48 @@ impl Metal {
             (a.has_compressor != 0).then_some(a.compressor),
             (a.has_swap != 0).then_some(a.swap),
         ))
+    }
+
+    /// Estimates motion between a synthetic pattern and the same pattern moved
+    /// by `(dx, dy)`, returning the mean interior vector and the share of
+    /// interior pixels within one pixel of `(-dx, -dy)`.
+    #[cfg(test)]
+    pub(crate) fn fg_flow_probe(&self, dx: i64, dy: i64) -> Option<(f32, f32, f32)> {
+        let mut a = bridge::FgFlowProbeArgs { shift_x: dx, shift_y: dy, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
+        (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good))
+    }
+
+    /// Estimates motion for a pattern moved by `(dx, dy)` with a small patch of
+    /// fresh noise in each frame, returning the mean patch vector and the share
+    /// of patch pixels within one pixel of `(-dx, -dy)`.
+    #[cfg(test)]
+    pub(crate) fn fg_flow_probe_noise_patch(&self, dx: i64, dy: i64) -> Option<(f32, f32, f32)> {
+        let mut a = bridge::FgFlowProbeArgs { shift_x: dx, shift_y: dy, mode: 2, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
+        (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good))
+    }
+
+    /// Estimates motion for a textured square moved by `(dx, dy)` over a still
+    /// textured background, optionally scoring thin strands at its edge.
+    #[cfg(test)]
+    pub(crate) fn fg_flow_probe_square(&self, dx: i64, dy: i64, strands: bool) -> Option<FgFlowSquare> {
+        let mut a = bridge::FgFlowProbeArgs {
+            shift_x: dx,
+            shift_y: dy,
+            mode: if strands { 3 } else { 1 },
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
+        (a.ok != 0).then_some(FgFlowSquare {
+            mean: (a.mv_x, a.mv_y),
+            square_good: a.good,
+            background_good: a.bg_good,
+            wake_good: a.wake_good,
+        })
     }
 
     /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
