@@ -5698,7 +5698,7 @@ struct fg_flow_probe_args {
     int64_t shift_x, shift_y;
     u64 mode, ok;
     float mv_x, mv_y, good, bg_good, wake_good;
-    float _pad[3];
+    uint32_t reliable, _pad[2];
 };
 
 static float half_to_float(uint16_t h)
@@ -5855,6 +5855,7 @@ static void fg_flow_probe_run(struct fg_flow_probe_args *a, struct fg_flow_scrat
         a->mv_y = (float)(sum_y / (double)n);
         a->good = (float)good / (float)n;
         a->bg_good = bg_n ? (float)bg_good / (float)bg_n : 0.0f;
+        a->reliable = fg_flow_reliable(sc);
         a->wake_good = wake_n ? (float)wake_good / (float)wake_n : 0.0f;
         a->ok = 1;
     }

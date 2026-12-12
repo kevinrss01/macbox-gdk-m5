@@ -476,13 +476,14 @@ impl Metal {
 
     /// Estimates motion between a synthetic pattern and the same pattern moved
     /// by `(dx, dy)`, returning the mean interior vector and the share of
-    /// interior pixels within one pixel of `(-dx, -dy)`.
+    /// interior pixels within one pixel of `(-dx, -dy)`, and whether the
+    /// consistency guard accepts the pair.
     #[cfg(test)]
-    pub(crate) fn fg_flow_probe(&self, dx: i64, dy: i64) -> Option<(f32, f32, f32)> {
+    pub(crate) fn fg_flow_probe(&self, dx: i64, dy: i64) -> Option<(f32, f32, f32, bool)> {
         let mut a = bridge::FgFlowProbeArgs { shift_x: dx, shift_y: dy, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
-        (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good))
+        (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good, a.reliable != 0))
     }
 
     /// The size a `world` is filtered to for a `target` drawable by

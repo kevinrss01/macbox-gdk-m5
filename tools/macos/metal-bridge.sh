@@ -3660,6 +3660,7 @@ struct fg_flow_scratch {
     id<MTLTexture> blocks[FG_FLOW_NBLK]; // block vectors, see fg_flow_encode
     u64 bw[FG_FLOW_NBLK], bh[FG_FLOW_NBLK], bfmt[FG_FLOW_NBLK], busage[FG_FLOW_NBLK];
     id<MTLTexture> coarse;
+    id<MTLBuffer> quality; // two bytes per block, read at flow completion
     u64 cw, ch, cfmt, cusage;
     id<MTLTexture> lum[4]; // grid-size cur, prev; half-size cur, prev
     u64 lw[4], lh[4], lfmt[4], lusage[4];
@@ -3682,6 +3683,36 @@ static int fg_flow_enabled(void)
         mode = e && e[0] && strcmp(e, "0") != 0 && strcasecmp(e, "off") != 0 && strcasecmp(e, "false") != 0;
     }
     return mode;
+}
+
+static int fg_flow_guard_enabled(void)
+{
+    const char *e = getenv("MACBOX_METALFX_FG_FLOW_GUARD");
+    return e && (!strcmp(e, "1") || !strcasecmp(e, "true") || !strcasecmp(e, "on"));
+}
+
+// Score the raw consistency check before filling holes masks lost matches.
+// Only read after flow completion on the serial queue or a private probe.
+static int fg_flow_reliable(const struct fg_flow_scratch *sc)
+{
+    const uint8_t *q = sc->quality.contents;
+    u64 w = sc->bw[0], h = sc->bh[0];
+    if (!q || !w || !h) return 0;
+    // Ignore the newly uncovered border. Four 8-pixel blocks cover the
+    // search radius plus refinement. Keep at least half of each axis.
+    u64 dx = MIN(4ull, w / 4), dy = MIN(4ull, h / 4);
+    u64 count = (w - 2 * dx) * (h - 2 * dy);
+    u64 confidence = 0, motion = 0;
+    for (u64 y = dy; y < h - dy; y++) {
+        const uint8_t *row = q + 2 * y * w;
+        for (u64 x = dx; x < w - dx; x++) {
+            confidence += row[2 * x];
+            motion += row[2 * x + 1];
+        }
+    }
+    // Require 80% mean consistency. As mean motion approaches the coarse
+    // search limit (24 grid pixels per axis), require a stronger match.
+    return confidence >= count * (motion > 14 * count ? 247 : 204);
 }
 
 static void fg_flow_dims(NSUInteger w, NSUInteger h, NSUInteger *in_w, NSUInteger *in_h)
@@ -3938,6 +3969,7 @@ static int fg_flow_pipelines(void)
         @"    texture2d<float, access::read> fwd [[texture(0)]],\n"
         @"    texture2d<float, access::read> back [[texture(1)]],\n"
         @"    texture2d<float, access::write> dst [[texture(2)]],\n"
+        @"    device uchar2 *quality [[buffer(1)]],\n"
         @"    constant FgFlowArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
@@ -3954,6 +3986,7 @@ static int fg_flow_pipelines(void)
         @"        err = min(err, length(f.xy + w));\n"
         @"    }\n"
         @"    float conf = min(1.0f - smoothstep(1.5f, 4.0f, err), 1.0f - smoothstep(0.10f, 0.25f, f.z));\n"
+        @"    quality[gid.y * a.bw + gid.x] = uchar2(rint(255.0f * conf), rint(length(f.xy)));\n"
         @"    dst.write(float4(f.xy, f.z, conf), gid);\n"
         @"}\n"
         @"kernel void fg_flow_fill(\n"
@@ -4097,6 +4130,14 @@ static int fg_flow_encode_with(struct fg_flow_scratch *sc, id<MTLCommandBuffer> 
         if (!blocks[i]) return 0;
     }
     if (!coarse) return 0;
+    NSUInteger bytes = 2 * bw * bh;
+    if (sc->quality.length < bytes) {
+        id<MTLBuffer> next = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!next) return 0;
+        if (sc->quality) unmake_resident(sc->quality);
+        sc->quality = next;
+        make_resident(next);
+    }
     struct fg_flow_args fa;
     memset(&fa, 0, sizeof(fa));
     fa.in_w = (uint32_t)in_w;
@@ -4155,6 +4196,7 @@ static int fg_flow_encode_with(struct fg_flow_scratch *sc, id<MTLCommandBuffer> 
     [enc setTexture:blocks[1] atIndex:0];
     [enc setTexture:blocks[2] atIndex:1];
     [enc setTexture:blocks[0] atIndex:2];
+    [enc setBuffer:sc->quality offset:0 atIndex:1];
     [enc setComputePipelineState:fg_flow_pso[7]];
     [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -4180,6 +4222,7 @@ static int fg_flow_encode_with(struct fg_flow_scratch *sc, id<MTLCommandBuffer> 
         [retain addObject:prev];
         for (int i = 0; i < 4; i++) [retain addObject:lum[i]];
         [retain addObject:coarse];
+        [retain addObject:sc->quality];
         for (int i = 0; i < FG_FLOW_NBLK; i++) [retain addObject:blocks[i]];
     }
     return 1;
@@ -4193,6 +4236,8 @@ static void fg_flow_scratch_free(struct fg_flow_scratch *sc)
         if (sc->blocks[i]) unmake_resident(sc->blocks[i]);
         sc->blocks[i] = nil;
     }
+    if (sc->quality) unmake_resident(sc->quality);
+    sc->quality = nil;
     if (sc->coarse) unmake_resident(sc->coarse);
     sc->coarse = nil;
     for (int i = 0; i < 4; i++) {
@@ -5045,7 +5090,17 @@ static void fg_frame_motion(struct fg_frame frame, id<MTLTexture> src)
     }
     fg_commit_stage(cb, frame, ^(id<MTLCommandBuffer> done) {
         fg_flow_note_gpu(done.GPUEndTime - done.GPUStartTime);
-        fg_frame_interpolate(flow, src);
+        // The ordinary first-frame path presents current color and retains
+        // it for the next pair, resetting MetalFX history after the gap.
+        if (fg_flow_guard_enabled() && !fg_flow_reliable(&fg_flow_live)) {
+            static u64 rejected;
+            if (++rejected == 1 || rejected % 120 == 0)
+                fprintf(stderr, "macbox_metal: flow guard: %llu unreliable pairs presented as real only\n",
+                        (unsigned long long)rejected);
+            fg_frame_interpolate(frame, src);
+        } else {
+            fg_frame_interpolate(flow, src);
+        }
     });
     if (++fg_flow_frames == 1)
         fprintf(stderr, "macbox_metal: frame interpolation is estimating motion from presented frames "

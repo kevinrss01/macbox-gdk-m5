@@ -130,7 +130,8 @@ pub(crate) struct FgFlowProbeArgs {
     pub(crate) good: f32,
     pub(crate) bg_good: f32,
     pub(crate) wake_good: f32,
-    pub(crate) pad: [f32; 3],
+    pub(crate) reliable: u32,
+    pub(crate) pad: [u32; 2],
 }
 
 /// Picks the size the frame-interpolation world is filtered to for a drawable

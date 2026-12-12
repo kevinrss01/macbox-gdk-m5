@@ -5611,9 +5611,19 @@ fn bridge_host_memory_returns_macos_counts() {
 fn fg_flow_recovers_a_known_shift() {
     let Some(m) = bridge("fg_flow_recovers_a_known_shift") else { return };
     for (dx, dy) in [(0i64, 0i64), (7, -5), (-18, 11)] {
-        let (mx, my, good) = m.fg_flow_probe(dx, dy).expect("bridge fg_flow_probe");
+        let (mx, my, good, reliable) = m.fg_flow_probe(dx, dy).expect("bridge fg_flow_probe");
+        assert!(reliable, "coherent shift ({dx}, {dy}) should pass the guard");
         assert!(good > 0.9, "shift ({dx}, {dy}): only {good} of interior vectors match, mean ({mx}, {my})");
         assert!((mx + dx as f32).abs() < 0.5 && (my + dy as f32).abs() < 0.5, "shift ({dx}, {dy}): mean vector ({mx}, {my})");
+    }
+}
+
+#[test]
+fn fg_flow_guard_rejects_out_of_range_motion() {
+    let Some(m) = bridge("fg_flow_guard_rejects_out_of_range_motion") else { return };
+    for (dx, dy) in [(84, 0), (-70, 32), (0, -64)] {
+        let (_, _, _, reliable) = m.fg_flow_probe(dx, dy).expect("bridge fg_flow_probe");
+        assert!(!reliable, "accepted out-of-range shift ({dx}, {dy})");
     }
 }
 

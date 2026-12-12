@@ -10,6 +10,8 @@ cat > "$fixture/macbox.sh" <<'STUB'
 #!/bin/sh
 set -eu
 test "$MACBOX_METALFX_FG_FLOW" = 1
+test "$MACBOX_METALFX_FG_FLOW_GUARD" = 1
+test "$MACBOX_METAL_INDIRECT_COMPUTE_CUT" = 1
 test "$MACBOX_METALFX_FG_DOWNSCALE" = 1
 test "$MACBOX_HEAP_DEFER_GUARD" = 0
 test "$MACBOX_GRAPHICS_BUDGET_MS" = 12
@@ -20,5 +22,5 @@ test "${12}" = 'synthetic app.exe'
 STUB
 chmod +x "$fixture/macbox.sh"
 unset MACBOX_METALFX_FG_FLOW MACBOX_METALFX_FG_DOWNSCALE MACBOX_GRAPHICS_BUDGET_MS MACBOX_COMPUTE_BUDGET_MS
-unset MACBOX_HEAP_DEFER_GUARD
+unset MACBOX_HEAP_DEFER_GUARD MACBOX_METALFX_FG_FLOW_GUARD MACBOX_METAL_INDIRECT_COMPUTE_CUT
 sh "$fixture/tools/macos/series-x-m5.sh" --no-fg --mute 'synthetic app.exe'
