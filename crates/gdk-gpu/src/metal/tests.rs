@@ -5605,3 +5605,104 @@ fn bridge_host_memory_returns_macos_counts() {
     assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
     assert!(swap.is_some(), "expected vm.swapusage");
 }
+
+#[test]
+fn fg_flow_recovers_a_known_shift() {
+    let Some(m) = bridge("fg_flow_recovers_a_known_shift") else { return };
+    for (dx, dy) in [(0i64, 0i64), (7, -5), (-18, 11)] {
+        let (mx, my, good) = m.fg_flow_probe(dx, dy).expect("bridge fg_flow_probe");
+        assert!(good > 0.9, "shift ({dx}, {dy}): only {good} of interior vectors match, mean ({mx}, {my})");
+        assert!((mx + dx as f32).abs() < 0.5 && (my + dy as f32).abs() < 0.5, "shift ({dx}, {dy}): mean vector ({mx}, {my})");
+    }
+}
+
+#[test]
+fn fg_down_picks_the_drawable_fit() {
+    let Some(m) = bridge("fg_down_picks_the_drawable_fit") else { return };
+    let dims = |world, target| m.fg_down_probe(world, target, true).expect("bridge fg_down_probe").0;
+    // A world larger than the drawable is filtered to the size it is shown at.
+    assert_eq!(dims((3840, 2160), (1920, 1080)), Some((1920, 1080)));
+    assert_eq!(dims((3840, 2160), (1920, 1200)), Some((1920, 1080)), "letterboxed in height");
+    assert_eq!(dims((3840, 2160), (1440, 1080)), Some((1440, 810)), "letterboxed in height");
+    assert_eq!(dims((2880, 2160), (1920, 1080)), Some((1440, 1080)), "pillarboxed");
+    assert_eq!(dims((3840, 2160), (1921, 1081)), Some((1921, 1081)), "within a pixel and a half of the target");
+    // Otherwise the world is left alone.
+    assert_eq!(dims((1920, 1080), (1920, 1080)), None, "same size");
+    assert_eq!(dims((1920, 1080), (3840, 2160)), None, "drawable larger");
+    assert_eq!(dims((1920, 1080), (3840, 1080)), None, "drawable wider only");
+    assert_eq!(dims((0, 0), (1920, 1080)), None, "no world");
+}
+
+#[test]
+fn fg_down_filters_to_the_box_average() {
+    let Some(m) = bridge("fg_down_filters_to_the_box_average") else { return };
+    for (world, target, want) in [
+        ((512u64, 256u64), (256u64, 128u64), Some((256u64, 128u64))),
+        ((512, 256), (256, 256), Some((256, 128))),
+        ((512, 256), (128, 64), Some((128, 64))),
+        ((512, 256), (1024, 512), None),
+    ] {
+        let (got, err) = m.fg_down_probe(world, target, false).expect("bridge fg_down_probe");
+        assert_eq!(got, want, "world {world:?} for drawable {target:?}");
+        // A single unfiltered tap would differ from the average by about 70 levels on noise.
+        assert!(err <= 2.0, "world {world:?} for drawable {target:?}: {err} levels from the box average");
+    }
+}
+
+#[test]
+fn fg_flow_keeps_a_still_background_around_a_moving_square() {
+    let Some(m) = bridge("fg_flow_keeps_a_still_background_around_a_moving_square") else { return };
+    for (dx, dy) in [(20i64, -12i64), (-14, 9)] {
+        let r = m.fg_flow_probe_square(dx, dy, false).expect("bridge fg_flow_probe");
+        eprintln!("fg flow square shift ({dx}, {dy}): {r:?}, wake still {:.3}", r.wake_good);
+        assert!(r.square_good > 0.9, "shift ({dx}, {dy}): only {} of square vectors match, mean {:?}", r.square_good, r.mean);
+        assert!(
+            (r.mean.0 + dx as f32).abs() < 0.5 && (r.mean.1 + dy as f32).abs() < 0.5,
+            "shift ({dx}, {dy}): square mean vector {:?}",
+            r.mean
+        );
+        assert!(r.background_good > 0.95, "shift ({dx}, {dy}): background moved, {} still", r.background_good);
+        // The uncovered wake has no match in the previous frame; its vectors
+        // must not smear the square's motion into it.
+        assert!(r.wake_good > 0.45, "shift ({dx}, {dy}): wake smeared, only {} still", r.wake_good);
+    }
+}
+
+#[test]
+fn fg_flow_keeps_thin_foreground_strands_distinct_from_the_background() {
+    let Some(m) = bridge("fg_flow_keeps_thin_foreground_strands_distinct_from_the_background") else { return };
+    for (dx, dy, strands, gaps) in [(5, 0, 0.40, 0.73), (8, 3, 0.12, 0.85)] {
+        let r = m.fg_flow_probe_square(dx, dy, true).expect("bridge fg_flow_probe");
+        eprintln!("fg flow strand shift ({dx}, {dy}): {r:?}");
+        assert!(r.square_good >= strands, "shift ({dx}, {dy}): only {} of strand vectors track the foreground", r.square_good);
+        assert!(r.background_good >= gaps, "shift ({dx}, {dy}): only {} of gap vectors stay still", r.background_good);
+    }
+}
+
+#[test]
+fn fg_flow_replaces_outlier_vectors_in_an_unmatched_patch() {
+    let Some(m) = bridge("fg_flow_replaces_outlier_vectors_in_an_unmatched_patch") else { return };
+    for (dx, dy) in [(7i64, -5i64), (-18, 11)] {
+        let (mx, my, good) = m.fg_flow_probe_noise_patch(dx, dy).expect("bridge fg_flow_probe");
+        eprintln!("fg flow noise patch shift ({dx}, {dy}): good {good:.3}, mean ({mx}, {my})");
+        assert!(good > 0.9, "shift ({dx}, {dy}): only {good} of patch vectors follow the surroundings, mean ({mx}, {my})");
+    }
+}
+
+#[test]
+fn fg_present_orders_fallback_writes_and_prefers_the_title_snapshot() {
+    let Some(m) = bridge("fg_present_orders_fallback_writes_and_prefers_the_title_snapshot") else { return };
+    // SAFETY: the entry writes four u64 results and retains no pointers.
+    let mut results = [0u64; 4];
+    unsafe { m.bridge.call(bridge::Call::FgPresentProbe, &mut results) };
+    let [snapshot_ok, seed_ok, interpolation_ok, mark_ok] = results;
+    assert_ne!(snapshot_ok & 1, 0, "frame snapshot priority or producer reset failed");
+    assert_ne!(snapshot_ok & 2, 0, "an A/B/A interpolator sequence reused history");
+    assert_ne!(snapshot_ok & 4, 0, "a failed stage did not show the original world and reseed");
+    assert_ne!(snapshot_ok & 8, 0, "an unsupported downscale format poisoned a supported one");
+    assert_eq!(seed_ok, 1, "seed blit did not wait for the worker read");
+    assert_ne!(interpolation_ok & 1, 0, "interpolation output write did not wait for the worker read");
+    assert_ne!(interpolation_ok & 2, 0, "a dropped job released an earlier generated frame read");
+    assert_ne!(interpolation_ok & 4, 0, "a partial routed batch lost the auxiliary read dependency");
+    assert_eq!(mark_ok, 1, "generated-frame marker was not exactly the top-left square");
+}
