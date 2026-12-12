@@ -85,7 +85,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 38
+#define ABI 39
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4205,17 +4205,20 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 }
 #endif
 
-static void present_fit_rect(
-    id<MTLTexture> src, id<MTLTexture> target,
+// Where a `sw x sh` image lands in a `tw x th` target: the largest centred
+// rectangle that keeps its aspect (the whole target when stretching or when
+// the two already match within a pixel and a half). `*letterboxed` is set when
+// bars remain. Pure, so `fg_down_dims` and the synthetic tests share it.
+static void present_fit_size(
+    NSUInteger sw_px, NSUInteger sh_px, NSUInteger tw_px, NSUInteger th_px, int stretch,
     MTLViewport *vp, MTLScissorRect *sc, int *letterboxed)
 {
-    *vp = (MTLViewport){ 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
-    *sc = (MTLScissorRect){ 0, 0, target.width, target.height };
+    *vp = (MTLViewport){ 0.0, 0.0, (double)tw_px, (double)th_px, 0.0, 1.0 };
+    *sc = (MTLScissorRect){ 0, 0, tw_px, th_px };
     *letterboxed = 0;
-    if (src && !present_stretch_enabled()
-        && src.width > 0 && src.height > 0 && target.width > 0 && target.height > 0) {
-        double sw = (double)src.width, sh = (double)src.height;
-        double tw = (double)target.width, th = (double)target.height;
+    if (!stretch && sw_px > 0 && sh_px > 0 && tw_px > 0 && th_px > 0) {
+        double sw = (double)sw_px, sh = (double)sh_px;
+        double tw = (double)tw_px, th = (double)th_px;
         double scale = fmin(tw / sw, th / sh);
         double vw = floor(sw * scale + 0.5);
         double vh = floor(sh * scale + 0.5);
@@ -4235,6 +4238,168 @@ static void present_fit_rect(
             *letterboxed = 1;
         }
     }
+}
+
+static void present_fit_rect(
+    id<MTLTexture> src, id<MTLTexture> target,
+    MTLViewport *vp, MTLScissorRect *sc, int *letterboxed)
+{
+    present_fit_size(src ? src.width : 0, src ? src.height : 0, target.width, target.height,
+                     present_stretch_enabled(), vp, sc, letterboxed);
+}
+
+// MACBOX_METALFX_FG_DOWNSCALE=1: frame interpolation costs by the size of its
+// colour and output textures, and a natively rendered title presents a world
+// (for example 3840x2160) far larger than the drawable (for example 1920x1080
+// for a Retina window). When the world is larger than the drawable, present()
+// first box-filters it into a bridge-owned texture of the size it would be
+// shown at (`fg_down_dims`, the present fit), and everything after that, the
+// motion estimate, the interpolator, the previous-colour ring and the
+// interpolated present, sees that texture as the presented frame. Depth and
+// motion keep the interpolator's input size. Off by default.
+static id<MTLTexture> fg_down_tex;
+static u64 fg_down_w, fg_down_h, fg_down_fmt, fg_down_usage;
+static struct {
+    MTLPixelFormat format;
+    id<MTLRenderPipelineState> pipeline;
+    u64 last_use;
+} fg_down_cache[4];
+static u64 fg_down_use_clock;
+static int fg_down_library_failed;
+
+static int fg_down_enabled(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("MACBOX_METALFX_FG_DOWNSCALE");
+        mode = e && e[0] && strcmp(e, "0") != 0 && strcasecmp(e, "off") != 0 && strcasecmp(e, "false") != 0;
+    }
+    return mode;
+}
+
+// The size a `sw x sh` world is filtered to for a `tw x th` drawable: the size
+// the present fit shows it at. Returns 0 (and leaves the outputs alone) when
+// that is not smaller than the world.
+static int fg_down_dims(NSUInteger sw, NSUInteger sh, NSUInteger tw, NSUInteger th, int stretch,
+                        NSUInteger *dw, NSUInteger *dh)
+{
+    if (!sw || !sh || !tw || !th) return 0;
+    MTLViewport vp;
+    MTLScissorRect sc;
+    int letterboxed = 0;
+    present_fit_size(sw, sh, tw, th, stretch, &vp, &sc, &letterboxed);
+    NSUInteger w = letterboxed ? (NSUInteger)vp.width : tw;
+    NSUInteger h = letterboxed ? (NSUInteger)vp.height : th;
+    if (!w || !h || w > sw || h > sh || (w == sw && h == sh)) return 0;
+    *dw = w;
+    *dh = h;
+    return 1;
+}
+
+static NSString *const FG_DOWN_SOURCE = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct V { float4 position [[position]]; float2 uv; };\n"
+    "struct DownArgs { float2 scale; uint2 taps; };\n"
+    "vertex V fg_down_vertex(uint id [[vertex_id]]) {\n"
+    "    float2 uv = float2((id << 1) & 2, id & 2);\n"
+    "    V v; v.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
+    "}\n"
+    // `scale` source pixels per output pixel. Each bilinear tap averages 2x2
+    // source pixels, so ceil(scale / 2) taps per axis, spread over the
+    // footprint, cover it: exactly a box filter for 2:1 and 4:1.
+    "fragment float4 fg_down_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]],\n"
+    "                                 constant DownArgs &a [[buffer(0)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float2 size = float2(plane.get_width(), plane.get_height());\n"
+    "    float2 centre = v.uv * size;\n"
+    "    float4 sum = float4(0);\n"
+    "    for (uint j = 0; j < a.taps.y; j++) {\n"
+    "        for (uint i = 0; i < a.taps.x; i++) {\n"
+    "            float2 off = ((float2(i, j) + 0.5) / float2(a.taps) - 0.5) * a.scale;\n"
+    "            sum += plane.sample(s, (centre + off) / size);\n"
+    "        }\n"
+    "    }\n"
+    "    return sum / float(a.taps.x * a.taps.y);\n"
+    "}\n";
+
+static id<MTLRenderPipelineState> fg_down_build_pipeline(MTLPixelFormat fmt)
+{
+    if (!device) return nil;
+    NSError *e = nil;
+    static id<MTLFunction> vertex, fragment;
+    if (!vertex || !fragment) {
+        id<MTLLibrary> lib = [device newLibraryWithSource:FG_DOWN_SOURCE options:nil error:&e];
+        vertex = [lib newFunctionWithName:@"fg_down_vertex"];
+        fragment = [lib newFunctionWithName:@"fg_down_fragment"];
+        if (!vertex || !fragment) {
+            fg_down_library_failed = 1;
+            fprintf(stderr, "macbox_metal: frame interpolation downscale shader failed: %s\n",
+                    e.localizedDescription.UTF8String ?: "?");
+            return nil;
+        }
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = vertex;
+    d.fragmentFunction = fragment;
+    d.colorAttachments[0].pixelFormat = fmt;
+    id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!pso) {
+        fprintf(stderr, "macbox_metal: frame interpolation downscale pipeline failed (format %lu): %s\n",
+                (unsigned long)fmt, e.localizedDescription.UTF8String ?: "?");
+    }
+    return pso;
+}
+
+static id<MTLRenderPipelineState> fg_down_pipeline_with(MTLPixelFormat fmt,
+    id<MTLRenderPipelineState> (*build)(MTLPixelFormat))
+{
+    int victim = 0;
+    for (int i = 0; i < 4; i++) {
+        if (fg_down_cache[i].last_use && fg_down_cache[i].format == fmt) {
+            fg_down_cache[i].last_use = ++fg_down_use_clock;
+            return fg_down_cache[i].pipeline;
+        }
+        if (fg_down_cache[i].last_use < fg_down_cache[victim].last_use) victim = i;
+    }
+    if (fg_down_library_failed || !device) return nil;
+    id<MTLRenderPipelineState> pso = build(fmt);
+    fg_down_cache[victim].format = fmt;
+    fg_down_cache[victim].pipeline = pso;
+    fg_down_cache[victim].last_use = ++fg_down_use_clock;
+    return pso;
+}
+
+static id<MTLRenderPipelineState> fg_down_pipeline(MTLPixelFormat fmt)
+{
+    return fg_down_pipeline_with(fmt, fg_down_build_pipeline);
+}
+
+// Encodes the filter of `src` into `dst` (any size, the same format as `src`,
+// usable as a render target) as one render pass in `cb`.
+static int fg_down_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst)
+{
+    id<MTLRenderPipelineState> pso = fg_down_pipeline(dst.pixelFormat);
+    if (!pso || !dst.width || !dst.height) return 0;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = dst;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 0;
+    if (error_info_level() > 0) enc.label = @"fg-down";
+    struct { float scale[2]; uint32_t taps[2]; } fa;
+    float sx = (float)src.width / (float)dst.width, sy = (float)src.height / (float)dst.height;
+    fa.scale[0] = sx;
+    fa.scale[1] = sy;
+    fa.taps[0] = (uint32_t)fminf(fmaxf(ceilf(sx * 0.5f), 1.0f), 4.0f);
+    fa.taps[1] = (uint32_t)fminf(fmaxf(ceilf(sy * 0.5f), 1.0f), 4.0f);
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentBytes:&fa length:sizeof(fa) atIndex:0];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return 1;
 }
 
 // Tracks drawables in in-flight GPU present command buffers so `want_fg` backs off only when
@@ -4582,8 +4747,9 @@ struct fg_frame {
     enum fg_snap_producer producer;
     u64 frame, order, release, present_ns, done_val, compute_serial;
     double committed, prev_committed;
+    NSUInteger width, height;
     float mv_sx, mv_sy, near_plane, far_plane, fov, dt;
-    int reset, depth_reversed, async, stats;
+    int reset, depth_reversed, async, stretch, stats;
 };
 
 static id<MTLCommandQueue> fg_queue;
@@ -4598,6 +4764,8 @@ static int fg_history_contiguous(u64 previous, u64 current)
 }
 
 static struct fg_present_tex fg_flow_depth, fg_flow_motion;
+static NSUInteger fg_filtered_w, fg_filtered_h;
+static MTLPixelFormat fg_filtered_fmt;
 
 static void fg_frame_error(id<MTLCommandBuffer> cb)
 {
@@ -4813,7 +4981,37 @@ static void fg_frame_start(struct fg_frame frame)
         fg_frame_fallback(frame);
         return;
     }
-    fg_frame_motion(frame, frame.world);
+    NSUInteger w, h;
+    id<MTLTexture> src = frame.world;
+    if (!fg_down_enabled() || (src.usage & MTLTextureUsageShaderRead) == 0
+        || !fg_down_dims(src.width, src.height, frame.width, frame.height, frame.stretch, &w, &h)
+        || (frame.depth && (frame.depth.width > w || frame.depth.height > h))
+        || !fg_down_pipeline(src.pixelFormat)) {
+        fg_frame_motion(frame, src);
+        return;
+    }
+    id<MTLTexture> dst = mfx_ensure_private_tex(
+        &fg_down_tex, &fg_down_w, &fg_down_h, &fg_down_fmt, &fg_down_usage, w, h, src.pixelFormat,
+        MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, nil);
+    id<MTLCommandBuffer> cb = dst ? new_command_buffer(fg_queue, 1, @"fg-down") : nil;
+    if (frame.compute_serial) [cb encodeWaitForEvent:compute_event value:frame.compute_serial];
+    if (!cb || !fg_down_encode(cb, src, dst)) {
+        fg_frame_motion(frame, src);
+        return;
+    }
+    fg_commit_stage(cb, frame, ^(id<MTLCommandBuffer> done) {
+        (void)done;
+        fg_frame_motion(frame, dst);
+    });
+    if (w != fg_filtered_w || h != fg_filtered_h || src.pixelFormat != fg_filtered_fmt) {
+        fg_filtered_w = w;
+        fg_filtered_h = h;
+        fg_filtered_fmt = src.pixelFormat;
+        fprintf(stderr, "macbox_metal: frame interpolation runs at the drawable fit (MACBOX_METALFX_FG_DOWNSCALE=1): "
+                "world %lux%lu -> %lux%lu, drawable %lux%lu\n",
+                (unsigned long)src.width, (unsigned long)src.height, (unsigned long)w, (unsigned long)h,
+                (unsigned long)frame.width, (unsigned long)frame.height);
+    }
 }
 
 API_AVAILABLE(macos(26.0))
@@ -4932,10 +5130,11 @@ static NTSTATUS present(void *p)
                         .world = src, .overlay = overlay_pipeline ? overlay : nil, .pipe = pipeline,
                         .generated = generated, .real = drawable, .producer = producer,
                         .frame = a->frame, .order = fg_present_frame + 1, .present_ns = asked,
+                        .width = size.width, .height = size.height,
                         .compute_serial = producer != FG_SNAP_NONE
                             ? atomic_load_explicit(&last_compute_serial, memory_order_relaxed) : 0,
                         .mv_sx = fg_mv_sx, .mv_sy = fg_mv_sy, .near_plane = 0.1f, .far_plane = 1000.0f,
-                        .fov = 60.0f, .depth_reversed = 1, .async = async,
+                        .fov = 60.0f, .depth_reversed = 1, .async = async, .stretch = present_stretch_enabled(),
                     };
                     if (producer == FG_SNAP_TITLE) {
                         frame.snapshot = fg_snap_completion;

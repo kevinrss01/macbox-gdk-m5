@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 38;
+pub(crate) const ABI: u64 = 39;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +63,8 @@ pub(crate) enum Call {
     FgPresentProbe = 30,
     #[cfg(test)]
     FgFlowProbe = 31,
+    #[cfg(test)]
+    FgDownProbe = 32,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit
@@ -129,6 +131,24 @@ pub(crate) struct FgFlowProbeArgs {
     pub(crate) bg_good: f32,
     pub(crate) wake_good: f32,
     pub(crate) pad: [f32; 3],
+}
+
+/// Picks the size the frame-interpolation world is filtered to for a drawable
+/// and, unless `dims_only`, runs the filter on noise (`fg_down_probe`).
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FgDownProbeArgs {
+    pub(crate) world_w: u64,
+    pub(crate) world_h: u64,
+    pub(crate) target_w: u64,
+    pub(crate) target_h: u64,
+    pub(crate) dims_only: u64,
+    pub(crate) ok: u64,
+    pub(crate) out_w: u64,
+    pub(crate) out_h: u64,
+    pub(crate) max_err: f32,
+    pub(crate) pad: f32,
 }
 
 /// Puts a wrap handle in (`resident = 1`) or takes it out (`resident = 0`) of

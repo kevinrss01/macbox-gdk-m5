@@ -5836,6 +5836,99 @@ static NTSTATUS fg_flow_probe(void *p)
     return 0;
 }
 
+// Test entry: the MACBOX_METALFX_FG_DOWNSCALE size choice and filter on a
+// synthetic world. `out_w x out_h` is the size chosen for a `target_w x
+// target_h` drawable (0 when the world is not filtered). Unless `dims_only`,
+// the filter runs on a random-noise world and `max_err` is the largest
+// difference, in 8-bit levels, from the exact box average (whole ratios only).
+struct fg_down_probe_args {
+    u64 world_w, world_h, target_w, target_h;
+    u64 dims_only, ok;
+    u64 out_w, out_h;
+    float max_err, _pad;
+};
+
+static NTSTATUS fg_down_probe(void *p)
+{
+    struct fg_down_probe_args *a = p;
+    a->ok = 0;
+    a->out_w = 0;
+    a->out_h = 0;
+    a->max_err = 0.0f;
+    @autoreleasepool {
+        NSUInteger dw = 0, dh = 0;
+        int down = fg_down_dims(a->world_w, a->world_h, a->target_w, a->target_h, 0, &dw, &dh);
+        if (down) {
+            a->out_w = dw;
+            a->out_h = dh;
+        }
+        if (a->dims_only || !down) {
+            a->ok = 1;
+            return 0;
+        }
+        const NSUInteger w = a->world_w, h = a->world_h;
+        if (!device || !queue || w % dw || h % dh) return 0;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> world = [device newTextureWithDescriptor:td];
+        td.width = dw;
+        td.height = dh;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> dst = [device newTextureWithDescriptor:td];
+        uint32_t *px = malloc(w * h * 4);
+        uint32_t *out = malloc(dw * dh * 4);
+        int done = 0;
+        if (world && dst && px && out) {
+            for (NSUInteger y = 0; y < h; y++) {
+                for (NSUInteger x = 0; x < w; x++) {
+                    uint32_t k = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u;
+                    k ^= k >> 13;
+                    k *= 0x5bd1e995u;
+                    k ^= k >> 15;
+                    k *= 0x27d4eb2du;
+                    px[y * w + x] = k ^ (k >> 16);
+                }
+            }
+            [world replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:w * 4];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            if (cb && fg_down_encode(cb, world, dst)) {
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusCompleted) {
+                    [dst getBytes:out bytesPerRow:dw * 4 fromRegion:MTLRegionMake2D(0, 0, dw, dh) mipmapLevel:0];
+                    NSUInteger bx = w / dw, by = h / dh;
+                    float worst = 0.0f;
+                    for (NSUInteger y = 0; y < dh; y++) {
+                        for (NSUInteger x = 0; x < dw; x++) {
+                            for (int c = 0; c < 4; c++) {
+                                double sum = 0.0;
+                                for (NSUInteger j = 0; j < by; j++)
+                                    for (NSUInteger i = 0; i < bx; i++)
+                                        sum += (double)((px[(y * by + j) * w + x * bx + i] >> (8 * c)) & 0xffu);
+                                double want = sum / (double)(bx * by);
+                                double got = (double)((out[y * dw + x] >> (8 * c)) & 0xffu);
+                                float err = (float)fabs(got - want);
+                                if (err > worst) worst = err;
+                            }
+                        }
+                    }
+                    a->max_err = worst;
+                    done = 1;
+                }
+            }
+        }
+        free(px);
+        free(out);
+        if (!done) return 0;
+        a->ok = 1;
+    }
+    return 0;
+}
+
 // Model a worker holding a texture read across the synchronous fallback.
 // Seed waits on the rotated previous color. Interpolation waits on the
 // output even when the current color's last read has already completed.
@@ -6026,6 +6119,14 @@ static int fg_history_switch_probe(void)
 }
 #endif
 
+static id<MTLRenderPipelineState> fg_down_probe_build_pipeline(MTLPixelFormat fmt)
+{
+    // Inject the pipeline creation failure without asking Metal's validation
+    // layer to compile a descriptor with a compressed color attachment.
+    if (fmt == MTLPixelFormatBC1_RGBA) return nil;
+    return fg_down_build_pipeline(fmt);
+}
+
 struct fg_present_probe_args { u64 snapshot_ok, seed_ok, interpolation_ok, mark_ok; };
 static NTSTATUS fg_present_probe(void *p)
 {
@@ -6046,6 +6147,12 @@ static NTSTATUS fg_present_probe(void *p)
 #else
         a->snapshot_ok |= 2 | 4;
 #endif
+        pthread_mutex_lock(&submit_lock);
+        if (!fg_down_pipeline_with(MTLPixelFormatBC1_RGBA, fg_down_probe_build_pipeline)
+            && fg_down_pipeline(MTLPixelFormatRGBA8Unorm)
+            && !fg_down_pipeline(MTLPixelFormatBC1_RGBA))
+            a->snapshot_ok |= 8;
+        pthread_mutex_unlock(&submit_lock);
         a->seed_ok = fg_present_wait_probe(0, 0);
         a->interpolation_ok = fg_present_wait_probe(1, 0);
         if (fg_pair_retirement_probe()) a->interpolation_ok |= 2;
@@ -6088,5 +6195,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     host_memory,
     fg_present_probe,
     fg_flow_probe,
+    fg_down_probe,
 };
 OBJC

@@ -5617,6 +5617,39 @@ fn fg_flow_recovers_a_known_shift() {
 }
 
 #[test]
+fn fg_down_picks_the_drawable_fit() {
+    let Some(m) = bridge("fg_down_picks_the_drawable_fit") else { return };
+    let dims = |world, target| m.fg_down_probe(world, target, true).expect("bridge fg_down_probe").0;
+    // A world larger than the drawable is filtered to the size it is shown at.
+    assert_eq!(dims((3840, 2160), (1920, 1080)), Some((1920, 1080)));
+    assert_eq!(dims((3840, 2160), (1920, 1200)), Some((1920, 1080)), "letterboxed in height");
+    assert_eq!(dims((3840, 2160), (1440, 1080)), Some((1440, 810)), "letterboxed in height");
+    assert_eq!(dims((2880, 2160), (1920, 1080)), Some((1440, 1080)), "pillarboxed");
+    assert_eq!(dims((3840, 2160), (1921, 1081)), Some((1921, 1081)), "within a pixel and a half of the target");
+    // Otherwise the world is left alone.
+    assert_eq!(dims((1920, 1080), (1920, 1080)), None, "same size");
+    assert_eq!(dims((1920, 1080), (3840, 2160)), None, "drawable larger");
+    assert_eq!(dims((1920, 1080), (3840, 1080)), None, "drawable wider only");
+    assert_eq!(dims((0, 0), (1920, 1080)), None, "no world");
+}
+
+#[test]
+fn fg_down_filters_to_the_box_average() {
+    let Some(m) = bridge("fg_down_filters_to_the_box_average") else { return };
+    for (world, target, want) in [
+        ((512u64, 256u64), (256u64, 128u64), Some((256u64, 128u64))),
+        ((512, 256), (256, 256), Some((256, 128))),
+        ((512, 256), (128, 64), Some((128, 64))),
+        ((512, 256), (1024, 512), None),
+    ] {
+        let (got, err) = m.fg_down_probe(world, target, false).expect("bridge fg_down_probe");
+        assert_eq!(got, want, "world {world:?} for drawable {target:?}");
+        // A single unfiltered tap would differ from the average by about 70 levels on noise.
+        assert!(err <= 2.0, "world {world:?} for drawable {target:?}: {err} levels from the box average");
+    }
+}
+
+#[test]
 fn fg_flow_keeps_a_still_background_around_a_moving_square() {
     let Some(m) = bridge("fg_flow_keeps_a_still_background_around_a_moving_square") else { return };
     for (dx, dy) in [(20i64, -12i64), (-14, 9)] {
@@ -5666,6 +5699,7 @@ fn fg_present_orders_fallback_writes_and_prefers_the_title_snapshot() {
     assert_ne!(snapshot_ok & 1, 0, "frame snapshot priority or producer reset failed");
     assert_ne!(snapshot_ok & 2, 0, "an A/B/A interpolator sequence reused history");
     assert_ne!(snapshot_ok & 4, 0, "a failed stage did not show the original world and reseed");
+    assert_ne!(snapshot_ok & 8, 0, "an unsupported downscale format poisoned a supported one");
     assert_eq!(seed_ok, 1, "seed blit did not wait for the worker read");
     assert_ne!(interpolation_ok & 1, 0, "interpolation output write did not wait for the worker read");
     assert_ne!(interpolation_ok & 2, 0, "a dropped job released an earlier generated frame read");
