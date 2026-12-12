@@ -4,6 +4,14 @@ Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and 
 
 User-supplied, unencrypted executables only. This repository contains no game files, keys, screenshots, title-specific patches, or DRM bypasses.
 
+## M5 Max Series X with scene motion
+
+Run `tools/macos/series-x-m5.sh /path/to/title.exe` after setup. This experimental profile uses upstream #128 to find velocity and depth, with indirect compute ordering (#208) and texture visibility (#211). Interpolation starts after motion calibration. The first run may compile shaders for several minutes. Use `--no-fg` to compare against native cadence.
+
+The profile retains full textures and the console render scale. The 1280 × 720 point window fits the output to 2560 × 1440 at 2× Retina. It uses `MACBOX_FG_AUTO_UI=zero-motion` to avoid treating moving scenery as a static overlay. It cannot guarantee that every overlay will stay sharp. Set `MACBOX_FG_AUTO_UI=mask` to compare the upstream UI mask. A high presented rate can include repeated images.
+
+Audio starts muted for this process. Press M to toggle it. Keyboard and controller share the same virtual pad. Set `MACBOX_ONE_PAD=0` for separate controllers.
+
 ## Quick Start (macOS Apple Silicon)
 
 ### Prerequisites
