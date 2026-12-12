@@ -10,9 +10,9 @@ the system Python 3 (3.9 or later), local storage and macOS process notification
 
 ```sh
 title="$HOME/my-data/my-title-id"
-history="$HOME/Library/Application Support/My Saves/my-title-id"
+history_dir="$HOME/Library/Application Support/My Saves/my-title-id"
 snapshot() {
-    sh tools/macos/save-history.sh --title "$title" --history "$history" "$@"
+    sh tools/macos/save-history.sh --title "$title" --history "$history_dir" "$@"
 }
 snapshot backup
 snapshot status
@@ -27,6 +27,11 @@ as the actual launcher. The first call watches the launcher's PID across exec.
 snapshot follow "$$" || exit 1
 exec ./macbox.sh run --data-dir "$HOME/my-data" "/path/to/app.exe"
 ```
+
+The status command shows a timestamp for each committed container. These times
+come from the original manifests. The snapshot ID records when the copy was made.
+A profile or settings write alone need not mean that story progress was saved.
+Status returns a nonzero exit code when live files differ from the snapshot.
 
 The watcher checks for changes every two seconds and again at process exit.
 It validates names and lengths in the manifest, verifies listed files, compares

@@ -56,6 +56,16 @@ class TestHistory(unittest.TestCase):
         self.assertEqual((b / self.box / "v2/0").read_bytes(), b"second")
         self.assertEqual(len(sh.snapshots(self.hist)), 2)
 
+    def test_status_distinguishes_commit_time_from_backup_and_detects_changes(self):
+        sh.os.utime(self.v / "manifest", (1234567890, 1234567890))
+        self.snapshot()
+        cmd = [sys.executable, sh.__file__, "--title", str(self.root),
+               "--history", str(self.hist), "status"]
+        output = subprocess.check_output(cmd, text=True)
+        self.assertIn(sh.datetime.fromtimestamp(1234567890).isoformat(), output)
+        (self.v / "0").write_bytes(b"new")
+        self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+
     def test_racing_commit_not_published(self):
         real_copy = sh.shutil.copy2
         def copy(*args, **kwargs):

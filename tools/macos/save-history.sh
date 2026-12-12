@@ -244,8 +244,15 @@ def main():
         verified = verify(latest)
         print("Verified", latest.name, len(verified), "files")
         if args.action == "status":
-            print("Current saves match" if verified == hashes(root, inventory(root))
-                  else "Current saves differ")
+            current = inventory(root)
+            check(verified == hashes(root, current) and inventory(root) == current,
+                  "Current saves differ. Wait for the next snapshot or run backup")
+            print("Current saves match")
+            for key in sorted(verified):
+                if key.startswith("saves/") and key.endswith("/manifest"):
+                    stamp = datetime.fromtimestamp((latest / key).stat().st_mtime)
+                    print(stamp.isoformat(timespec="seconds"), Path(key).parent.parent.name,
+                          Path(key).parent.name)
         return
     with (history / ".lock").open("a") as lock:
         try:
