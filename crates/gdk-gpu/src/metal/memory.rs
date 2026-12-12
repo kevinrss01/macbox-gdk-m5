@@ -639,15 +639,38 @@ fn is_lazy_phys_handle(handle: Handle) -> bool {
 
 #[inline]
 fn promote_lazy_slice(start: usize, w: &Wrap) {
-    promote_lazy_phys_handle(w.handle);
     w.promote_if_lazy(|| {
-        LAZY_SLICE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        // Only the first use of a lazy slice needs the shared registry lock.
+        promote_lazy_phys_handle(w.handle);
         if w.page_id().is_none()
             && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
         {
             w.set_page_id(Some(id));
         }
+        // Keep the last outstanding slice visible to pointer-page miss
+        // handling until its page-table entry has been published.
+        LAZY_SLICE_COUNT.fetch_sub(1, Ordering::Release);
     });
+}
+
+/// A root view may coalesce adjacent slices without translating any one
+/// of them through `place_in`. Make the shared backing resident before
+/// publishing the span or its pair. The slices keep their own page IDs.
+fn physical_span(len: usize, handle: Handle, base_offset: usize, gpu: u64, now: u64) -> Wrap {
+    promote_lazy_phys_handle(handle);
+    Wrap {
+        len,
+        handle,
+        base_offset,
+        gpu,
+        id: Wrap::new_page_id(None),
+        wrap_id: next_wrap_id(),
+        owned: false,
+        touched: AtomicBool::new(true),
+        detiled: AtomicBool::new(false),
+        promotion: None,
+        last_used: AtomicU64::new(now),
+    }
 }
 
 pub(crate) fn register_lazy_phys_handle(handle: Handle) {
@@ -1024,22 +1047,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
     }
     let now = crate::frame::current();
     let (wrap, new_handle) = if same_section {
-        (
-            Wrap {
-                len: run_len,
-                handle: first_handle,
-                base_offset: first_base,
-                gpu: first_gpu,
-                id: Wrap::new_page_id(None),
-                wrap_id: next_wrap_id(),
-                owned: false,
-                touched: AtomicBool::new(true),
-                detiled: AtomicBool::new(false),
-                promotion: None,
-                last_used: AtomicU64::new(now),
-            },
-            None,
-        )
+        (physical_span(run_len, first_handle, first_base, first_gpu, now), None)
     } else {
         let m = super::metal()?;
         let made = match wrap_writable(m, run_start, run_len) {
@@ -1727,22 +1735,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
     // residency churn) so unmapping any constituent view still invalidates
     // slots/typed views made from it.
     let (wrap, new_handle) = if same_section {
-        (
-            Wrap {
-                len: run_len,
-                handle: first_handle,
-                base_offset: first_base,
-                gpu: first_gpu,
-                id: Wrap::new_page_id(None),
-                wrap_id: next_wrap_id(),
-                owned: false,
-                touched: AtomicBool::new(true),
-                detiled: AtomicBool::new(false),
-                promotion: None,
-                last_used: AtomicU64::new(now),
-            },
-            None,
-        )
+        (physical_span(run_len, first_handle, first_base, first_gpu, now), None)
     } else {
         let m = super::metal()?;
         let made = match wrap_writable(m, run_start, run_len) {
@@ -3894,6 +3887,25 @@ mod tests {
             // Write distinct sentinel into each page through title VA.
             // SAFETY: inside `base`.
             unsafe { ((base + k * PAGE) as *mut u32).write_volatile(0xa500_0000 | k as u32) };
+        }
+
+        let lazy = is_lazy_phys_handle(heap.slice(0).0);
+        // A root view can be the first consumer of an entire physical section.
+        // Ensure the backing handle is resident before a normal translation
+        // has a chance to promote the first slice on our behalf.
+        let root = {
+            // Bound the view to the heap even if the destination is adjacent.
+            let table = WRAPS.read().unwrap();
+            span_for_root_view(&table, base, base, base + 4 * PAGE, base).expect("root spanning the section")
+        };
+        assert_eq!(root.handle, heap.slice(0).0);
+        assert_eq!(root.left, 4 * PAGE);
+        assert!(!is_lazy_phys_handle(root.handle), "root span left its physical heap nonresident");
+        if lazy {
+            // The span owns a pair, not each slice's pointer-page entry.
+            let page = (base + PAGE) as u64;
+            assert!(promote_deferred_at(page), "slice should still have its own deferred entry");
+            assert!(!promote_deferred_at(page), "slice should publish its entry only once");
         }
 
         // Translating across all 4 contiguous slices of one section must coalesce
