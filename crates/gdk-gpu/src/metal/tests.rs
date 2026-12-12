@@ -5641,6 +5641,9 @@ fn fg_down_filters_to_the_box_average() {
         ((512u64, 256u64), (256u64, 128u64), Some((256u64, 128u64))),
         ((512, 256), (256, 256), Some((256, 128))),
         ((512, 256), (128, 64), Some((128, 64))),
+        // The middle texel of each three has equal coverage in both output pixels.
+        ((384, 216), (256, 144), Some((256, 144))),
+        ((384, 216), (256, 256), Some((256, 144))),
         ((512, 256), (1024, 512), None),
     ] {
         let (got, err) = m.fg_down_probe(world, target, false).expect("bridge fg_down_probe");

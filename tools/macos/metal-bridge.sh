@@ -4353,6 +4353,11 @@ static NSString *const FG_DOWN_SOURCE = @
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    float2 size = float2(plane.get_width(), plane.get_height());\n"
     "    float2 centre = v.uv * size;\n"
+    // A 3:2 footprint alternates between [1, 1/2] and [1/2, 1].
+    // Centre sampling gives 3/4 and 1/4 instead of 2/3 and 1/3.
+    // Shift by 1/12 texel in alternating directions, with the same single tap.
+    "    float2 phase = float2(uint2(v.position.xy) & 1u);\n"
+    "    centre += select(float2(0), (0.5 - phase) / 6.0, a.scale == float2(1.5));\n"
     "    float4 sum = float4(0);\n"
     "    for (uint j = 0; j < a.taps.y; j++) {\n"
     "        for (uint i = 0; i < a.taps.x; i++) {\n"

@@ -5840,7 +5840,7 @@ static NTSTATUS fg_flow_probe(void *p)
 // synthetic world. `out_w x out_h` is the size chosen for a `target_w x
 // target_h` drawable (0 when the world is not filtered). Unless `dims_only`,
 // the filter runs on a random-noise world and `max_err` is the largest
-// difference, in 8-bit levels, from the exact box average (whole ratios only).
+// difference, in 8-bit levels, from the exact area-weighted box average.
 struct fg_down_probe_args {
     u64 world_w, world_h, target_w, target_h;
     u64 dims_only, ok;
@@ -5867,7 +5867,7 @@ static NTSTATUS fg_down_probe(void *p)
             return 0;
         }
         const NSUInteger w = a->world_w, h = a->world_h;
-        if (!device || !queue || w % dw || h % dh) return 0;
+        if (!device || !queue || !dw || !dh) return 0;
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                       width:w
                                                                                      height:h
@@ -5900,16 +5900,23 @@ static NTSTATUS fg_down_probe(void *p)
                 [cb waitUntilCompleted];
                 if (cb.status == MTLCommandBufferStatusCompleted) {
                     [dst getBytes:out bytesPerRow:dw * 4 fromRegion:MTLRegionMake2D(0, 0, dw, dh) mipmapLevel:0];
-                    NSUInteger bx = w / dw, by = h / dh;
+                    // Independent reference: one source texel spans dw by dh
+                    // integer units, one output pixel spans w by h units.
                     float worst = 0.0f;
                     for (NSUInteger y = 0; y < dh; y++) {
+                        NSUInteger y0 = y * h, y1 = y0 + h;
                         for (NSUInteger x = 0; x < dw; x++) {
+                            NSUInteger x0 = x * w, x1 = x0 + w;
                             for (int c = 0; c < 4; c++) {
                                 double sum = 0.0;
-                                for (NSUInteger j = 0; j < by; j++)
-                                    for (NSUInteger i = 0; i < bx; i++)
-                                        sum += (double)((px[(y * by + j) * w + x * bx + i] >> (8 * c)) & 0xffu);
-                                double want = sum / (double)(bx * by);
+                                for (NSUInteger j = y0 / dh; j * dh < y1; j++) {
+                                    NSUInteger dy = MIN(y1, (j + 1) * dh) - MAX(y0, j * dh);
+                                    for (NSUInteger i = x0 / dw; i * dw < x1; i++) {
+                                        NSUInteger dx = MIN(x1, (i + 1) * dw) - MAX(x0, i * dw);
+                                        sum += (double)((px[j * w + i] >> (8 * c)) & 0xffu) * dx * dy;
+                                    }
+                                }
+                                double want = sum / ((double)w * h);
                                 double got = (double)((out[y * dw + x] >> (8 * c)) & 0xffu);
                                 float err = (float)fabs(got - want);
                                 if (err > worst) worst = err;
