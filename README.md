@@ -10,7 +10,7 @@ Run `tools/macos/series-x-m5.sh /path/to/title.exe` after setup. This opt-in pro
 
 - Add `--no-fg` to see only rendered frames. Fast pans, thin details and baked-in overlays can warp with estimated motion. A displayed rate near 40 can still mean 20 rendered frames per second.
 - Use `MACBOX_AUDIO_MUTE=1` for a silent start with the M toggle. The upstream `--mute` option independently silences the mixer for unattended runs.
-- Set `MACBOX_HEAP_DEFER_GUARD=0` for standard tracking. The profile allows 12 ms for pending pipeline waits per frame. New shader caches can cause incomplete frames and stalls until compilation finishes.
+- Use standard descriptor tracking by default. On two warm-cache camera pans, deferral raised the median of the five-second p95 frame times from 73–77 ms to 109–112 ms. Set `MACBOX_HEAP_DEFER_GUARD=1` to compare on another machine. The profile allows 12 ms for pending pipeline waits per frame. New shader caches can cause incomplete frames and stalls until compilation finishes.
 - Set `MACBOX_ONE_PAD=0` for separate controllers.
 
 This branch integrates the flow and presentation work in #230, #232 and #233 with #223, #227 and #228. Its changes are experimental. The profile does not guarantee a frame rate.

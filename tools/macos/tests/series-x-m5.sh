@@ -20,4 +20,5 @@ test "${12}" = 'synthetic app.exe'
 STUB
 chmod +x "$fixture/macbox.sh"
 unset MACBOX_METALFX_FG_FLOW MACBOX_METALFX_FG_DOWNSCALE MACBOX_GRAPHICS_BUDGET_MS MACBOX_COMPUTE_BUDGET_MS
-MACBOX_HEAP_DEFER_GUARD=0 sh "$fixture/tools/macos/series-x-m5.sh" --no-fg --mute 'synthetic app.exe'
+unset MACBOX_HEAP_DEFER_GUARD
+sh "$fixture/tools/macos/series-x-m5.sh" --no-fg --mute 'synthetic app.exe'
