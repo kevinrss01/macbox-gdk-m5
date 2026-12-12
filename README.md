@@ -4,6 +4,17 @@ Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and 
 
 User-supplied, unencrypted executables only. This repository contains no game files, keys, screenshots, title-specific patches, or DRM bypasses.
 
+## M5 Max Series X trial
+
+Run `tools/macos/series-x-m5.sh /path/to/title.exe` after setup. This opt-in profile was tested on a 64 GiB M5 Max. It keeps full textures and lossless target compression. The default 1280 × 720 point window fits the final image to 2560 × 1440 at 2× Retina before interpolation. It leaves the console render resolution and color settings alone. The 3:2 area filter uses one bilinear sample and covers both phases of the pixel grid.
+
+- Add `--no-fg` to see only rendered frames. Fast pans, thin details and baked-in overlays can warp with estimated motion. A displayed rate near 40 can still mean 20 rendered frames per second.
+- Use `MACBOX_AUDIO_MUTE=1` for a silent start with the M toggle. The upstream `--mute` option independently silences the mixer for unattended runs.
+- Set `MACBOX_HEAP_DEFER_GUARD=0` for standard tracking. The profile allows 12 ms for pending pipeline waits per frame. New shader caches can cause incomplete frames and stalls until compilation finishes.
+- Set `MACBOX_ONE_PAD=0` for separate controllers.
+
+This branch integrates the flow and presentation work in #230, #232 and #233 with #223, #227 and #228. Its changes are experimental. The profile does not guarantee a frame rate.
+
 ## Quick Start (macOS Apple Silicon)
 
 ### Prerequisites

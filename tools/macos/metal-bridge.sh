@@ -56,6 +56,7 @@ cat <<'OBJC'
 #endif
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <CoreAudio/CoreAudio.h>
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -1572,6 +1573,30 @@ static void mfx_fg_init(void);
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks, host_flags; char cache[1024]; char name[64]; char err[128]; u64 archive_write; u64 gpu_family; };
+// Whether macOS plays this process's sound (kAudioHardwarePropertyProcessIsAudible):
+// MACBOX_AUDIO_MUTE=1 starts with it off, and the M key turns it off and on.
+// The title's audio keeps running either way, so its timing is unchanged.
+static _Atomic int title_audible = 1;
+static void set_title_audible(int audible, const char *why)
+{
+    UInt32 value = audible ? 1 : 0;
+    AudioObjectPropertyAddress address = {
+        kAudioHardwarePropertyProcessIsAudible,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    OSStatus status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, sizeof(value), &value);
+    if (status == noErr) {
+        atomic_store(&title_audible, audible);
+        fprintf(stderr, "macbox_metal: sound %s (%s)\n", audible ? "on" : "off", why);
+    } else {
+        fprintf(stderr, "macbox_metal: macOS refused to turn this process's sound %s (%s, OSStatus %d)\n",
+                audible ? "on" : "off", why, (int)status);
+    }
+}
+
+// 0: the device, its queue, the completion event and the residency set,
+// made once. `completion` and `errors` are PE words this library writes.
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1588,6 +1613,8 @@ static NTSTATUS init(void *p)
                 fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
+            const char *mute = getenv("MACBOX_AUDIO_MUTE");
+            if (mute && strcmp(mute, "1") == 0) set_title_audible(0, "MACBOX_AUDIO_MUTE=1");
             event = [device newSharedEvent];
             queue_order_event = [device newSharedEvent];
             const char *so = getenv("MACBOX_METAL_SHARED_ORDER");
@@ -2033,6 +2060,14 @@ static void install_mouse_monitor_main(void)
         // The key left of 1 (` on ANSI, § / ^ on ISO keyboards; key codes 50
         // and 10) or fn+F7 toggles the FPS HUD; swallowed so the title never
         // sees it. Neither keyboard gamepad layout uses these keys.
+        // M turns the title's sound off and on, once per press; the title
+        // sees neither the key nor its repeats.
+        if (event.type == NSEventTypeKeyDown
+            && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))
+            && [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"m"]) {
+            if (!event.isARepeat) set_title_audible(!atomic_load(&title_audible), "M key");
+            return nil;
+        }
         if (event.type == NSEventTypeKeyDown
             && (event.keyCode == 50 || event.keyCode == 10 || event.keyCode == 98)
             && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption
@@ -7895,7 +7930,7 @@ sh "$(dirname "$0")/metal-barrier-batch.sh"
 sh "$(dirname "$0")/metal-bridge-submit.sh"
 } | /usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController -framework IOKit -framework CoreFoundation
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework CoreAudio -framework GameController -framework IOKit -framework CoreFoundation
 codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
 mv -f "$so_tmp" "$so"

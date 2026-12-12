@@ -119,7 +119,9 @@ Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers
 
 A Wine built without SDL2 (on macOS, only the IOHID bus) lists a DualSense as a plain HID gamepad, and XInput then has no pad. MacBox reads DualSense and DualSense Edge pads through HID itself in that case: an XInput slot with no pad takes the next such pad (cross A, circle B, square X, triangle Y, options Menu, create and the touchpad View; no rumble). `MACBOX_HID_PADS=0` turns this off.
 
-When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
+`tools/macos/run.sh` sets `MACBOX_ONE_PAD=1`: the title sees one pad that is always there, fed by the keyboard, the mouse and every controller. A controller plugged in while the title runs works at once, and the keyboard keeps working beside it. With `MACBOX_ONE_PAD=0` each controller is a pad of its own, as on the console, and the keyboard's pad exists only while no controller is connected: a controller plugged in after the start makes the title report its pad disconnected.
+
+Keyboard + mouse drive a virtual Xbox gamepad:
 - **Left stick:** `W` / `A` / `S` / `D`
 - **Right stick (camera/aim):** Click inside the game window to capture & hide the cursor for native relative mouse-look (`Esc`, `F8`, or losing focus releases), or `I` / `J` / `K` / `L`
 - **Triggers:** `Right Click` / `Z` (LT), `Left Click` / `C` (RT)
