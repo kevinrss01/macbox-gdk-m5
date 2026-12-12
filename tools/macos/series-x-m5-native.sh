@@ -3,7 +3,22 @@
 # Keep the console render scale. The title may still use temporal upscaling.
 set -eu
 cd "$(dirname "$0")/../.."
-export MACBOX_GAME_MODE=0 MACBOX_FG_AUTO=0 MACBOX_METALFX_FG=0
+# run.sh scopes Game Mode to the session and respects a manual policy.
+export MACBOX_GAME_MODE="${MACBOX_GAME_MODE:-1}"
+# No interpolation by default. Explicit --fg enables scene vectors with a
+# real-UI composite. Never interpolate a final color with the UI baked in.
+export MACBOX_FG_AUTO=0 MACBOX_METALFX_FG=0
+for arg do
+    case "$arg" in
+        --fg) MACBOX_FG_AUTO=1 ;;
+        --no-fg) MACBOX_FG_AUTO=0 ;;
+        --) break ;;
+    esac
+done
+if [ "$MACBOX_FG_AUTO" = 1 ]; then
+    export MACBOX_FG_AUTO_UI=mask MACBOX_FG_AUTO_UI_STRICT=1
+    export MACBOX_FG_AUTO_UI_PRE=auto MACBOX_FG_AUTO_UI_DILATE=4 MACBOX_FG_AUTO_UI_HOLD=1
+fi
 export MACBOX_METAL_INDIRECT_COMPUTE_CUT=1 MACBOX_COLD_UNRESIDENT=0
 export MACBOX_HEAP_DEFER_GUARD=0 MACBOX_PIPELINE_SKIP=0
 # A positive budget opts into dropping uncompiled passes even with SKIP=0.
