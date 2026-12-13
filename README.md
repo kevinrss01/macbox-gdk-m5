@@ -11,8 +11,6 @@ This fork of [srt54558/macbox-gdk](https://github.com/srt54558/macbox-gdk) is tu
 | `MACBOX_KEYS_FILE=<path>` | Reads scripted keys from a file while the title runs, so a test script can drive it without focusing its window. |
 | Wine `mmdevapi-spatial-stream-release.patch` | A title that reopens its spatial audio output used to leave the old stream and its `audio_client_timer` thread running each time. After an hour of play about 4,500 such threads, each waking every 10 ms, kept 74% of the CPU in the kernel and the frame rate fell to about 15. The stream and its timer now stop when the title releases it. |
 | Catmull-Rom present filter (`MACBOX_PRESENT_FILTER=linear` turns it off) | A Series S frame (1920x1080) shown in a Retina window (3200x1800 on a 16-inch MacBook Pro) was stretched with bilinear filtering. It is now drawn with Catmull-Rom wherever the window is larger than the frame: on a static scene, edge contrast (mean Laplacian) rises about 20% at no measurable cost. |
-| `M` key | Turns the title's sound off and on while it runs. Runs started with `--mute` or `MACBOX_AUDIO_MUTE=1` start silent. |
-| `MACBOX_ONE_PAD=1` by default | The title sees one pad, fed by the keyboard, the mouse and every controller. A DualSense or Xbox controller plugged in mid-session works at once; before, the title reported its pad disconnected. Keyboard steering keeps its ramp in this mode. |
 
 ### Measured on an M5 Max
 
@@ -36,10 +34,12 @@ User-supplied, unencrypted executables only. This repository contains no game fi
 - **Homebrew**: https://brew.sh
 - **Apple Game Porting Toolkit (GPTK)** `.dmg` downloaded from [Apple Developer](https://developer.apple.com/download/all/?q=game%20porting%20toolkit) (provides `D3DMetal.framework` and `libmetalirconverter.dylib`)
 
-### 1. Clone and build everything (one command)
+### 1. Clone and build
+
+Copy the HTTPS URL from the Code menu and substitute it below.
 
 ```bash
-git clone https://github.com/kevinrss01/macbox-gdk-m5.git
+git clone "<HTTPS URL from the Code menu>" macbox-gdk-m5
 cd macbox-gdk-m5
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ```

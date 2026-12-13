@@ -97,7 +97,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_AUDIO_PRIORITY=0` | Don't raise audio threads to `THREAD_PRIORITY_HIGHEST` or promote them in macOS scheduling (QoS `USER_INTERACTIVE` for every audio thread, or `THREAD_PRECEDENCE_POLICY` where macOS refuses the QoS request, as it does for Wine threads; plus `THREAD_TIME_CONSTRAINT_POLICY` for the threads that drive `XApu`/`XDsp`) |
 | `MACBOX_AUDIO_RT=0` | Keep the audio priority boost but skip `THREAD_TIME_CONSTRAINT_POLICY` (real-time scheduling) for the threads that drive `XApu`/`XDsp` |
 | `MACBOX_AUDIO_DIAG=1` | Log, every 2.5 s, the audio mixer rate (`XApuGetResultCount` calls per second), Opus and DSP timings, and whether audio threads were promoted |
-| `MACBOX_AUDIO_MUTE=1` | Keep the title's audio running (mixing, decoding and their timing are unchanged) but have macOS play none of the process's output (`kAudioHardwarePropertyProcessIsAudible`), for unattended or benchmark runs (`./macbox.sh --mute`). The `M` key turns the sound off and on while the title runs. Native Metal backend only |
+| `MACBOX_AUDIO_MUTE=1` | Keep the title's audio running (mixing, decoding and their timing are unchanged) but have macOS play none of the process's output (`kAudioHardwarePropertyProcessIsAudible`), for unattended or benchmark runs (`./macbox.sh --mute`). Native Metal backend only |
 | `MACBOX_WALK_PARTIAL=auto\|all\|<hashes>` | Opt-in partial wave64 walk opening for cross-lane reads when a full exact walk fails |
 | `MACBOX_TEXTURE_BACK=0\|1` | Copy GPU-written water height/displacement textures back to CPU memory so water physics works (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
@@ -113,15 +113,12 @@ Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers
 
 A Wine built without SDL2 (on macOS, only the IOHID bus) lists a DualSense as a plain HID gamepad, and XInput then has no pad. MacBox reads DualSense and DualSense Edge pads through HID itself in that case: an XInput slot with no pad takes the next such pad (cross A, circle B, square X, triangle Y, options Menu, create and the touchpad View; no rumble). `MACBOX_HID_PADS=0` turns this off.
 
-`tools/macos/run.sh` sets `MACBOX_ONE_PAD=1`: the title sees one pad that is always there, fed by the keyboard, the mouse and every controller. A controller plugged in while the title runs works at once, and the keyboard keeps working beside it. With `MACBOX_ONE_PAD=0` each controller is a pad of its own, as on the console, and the keyboard's pad exists only while no controller is connected: a controller plugged in after the start makes the title report its pad disconnected.
-
-Keyboard + mouse drive a virtual Xbox gamepad:
+When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
 - **Left stick:** `W` / `A` / `S` / `D`
 - **Right stick (camera/aim):** Click inside the game window to capture & hide the cursor for native relative mouse-look (`Esc`, `F8`, or losing focus releases), or `I` / `J` / `K` / `L`
 - **Triggers:** `Right Click` / `Z` (LT), `Left Click` / `C` (RT)
 - **Shoulders:** `Scroll Up` / `Q` (LB), `Scroll Down` / `E` (RB)
 - **Buttons:** `Space` / `Enter` (A), `Esc` / `Backspace` (B), `X` (X), `Y` (Y), `F` / `H` (LS / RS), `Tab` (Menu), `V` (View), Arrow keys (D-pad)
-- **Sound:** `M` turns the title's sound off and on (the title does not see the key)
 
 ## Running Tests Under Wine
 
