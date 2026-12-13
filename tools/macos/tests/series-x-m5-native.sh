@@ -20,20 +20,24 @@ test -z "${MACBOX_GRAPHICS_BUDGET_MS+x}${MACBOX_COMPUTE_BUDGET_MS+x}"
 test "$MACBOX_METAL_LAZY_CPU_WRAPS:$MACBOX_MLOCK_XMEM:$MACBOX_SPLIT_WRAPS_MB" = 1:0:32
 test "$MACBOX_TIGHT_HEAPS:$MACBOX_TEXTURE_UNUSED_MB" = 1:96
 test "$MACBOX_AUDIO_MUTE:$MACBOX_ONE_PAD" = "$EXPECTED"
+test "$MACBOX_AUDIO_FOLLOW_DEFAULT:$MACBOX_AUDIO_DEFAULT_ONLY" = "$EXPECTED"
+test "$MACBOX_PIPELINE_WORKERS:$MACBOX_METAL_COMPILER_JOBS" = "$JOBS"
 test "$#" = "$NARGS"
 test "$1 $2 $3 $4 $5 $6" = 'run --preset quality --retina --window 1280x720'
-test "$7 $8 $9 ${10}" = '--no-fg --rt-compress --no-fullscreen --fps-hud'
+test "$7 $8 $9 ${10}" = '--no-fg --no-rt-compress --no-fullscreen --fps-hud'
 for last do :; done
 test "$last" = 'synthetic app.exe'
 STUB
 chmod +x "$fixture/macbox.sh"
-unset MACBOX_AUDIO_MUTE MACBOX_ONE_PAD
+unset MACBOX_AUDIO_MUTE MACBOX_ONE_PAD MACBOX_AUDIO_FOLLOW_DEFAULT MACBOX_AUDIO_DEFAULT_ONLY
 export MACBOX_GRAPHICS_BUDGET_MS=12 MACBOX_COMPUTE_BUDGET_MS=12 MACBOX_PIPELINE_SKIP=1
-unset MACBOX_GAME_MODE
+unset MACBOX_GAME_MODE MACBOX_PIPELINE_WORKERS MACBOX_METAL_COMPILER_JOBS
 export MACBOX_FG_AUTO=1 MACBOX_METALFX_FG=1 MACBOX_FG_AUTO_UI=zero-motion
-export EXPECT_MODE=1:0:0 NARGS=11
+export EXPECT_MODE=1:0:0 NARGS=11 JOBS=8:6
 EXPECTED=1:1 sh "$fixture/tools/macos/series-x-m5-native.sh" 'synthetic app.exe'
-EXPECT_MODE=0:0:0 MACBOX_GAME_MODE=0 EXPECTED=0:0 MACBOX_AUDIO_MUTE=0 MACBOX_ONE_PAD=0 sh "$fixture/tools/macos/series-x-m5-native.sh" 'synthetic app.exe'
+JOBS=4:2 MACBOX_PIPELINE_WORKERS=4 MACBOX_METAL_COMPILER_JOBS=2 \
+    EXPECT_MODE=0:0:0 MACBOX_GAME_MODE=0 EXPECTED=0:0 MACBOX_AUDIO_MUTE=0 MACBOX_ONE_PAD=0 \
+    MACBOX_AUDIO_DEFAULT_ONLY=0 MACBOX_AUDIO_FOLLOW_DEFAULT=0 sh "$fixture/tools/macos/series-x-m5-native.sh" 'synthetic app.exe'
 
 EXPECT_MODE=1:1:0 EXPECTED=1:1 NARGS=12 sh "$fixture/tools/macos/series-x-m5-native.sh" --fg 'synthetic app.exe'
 EXPECTED=1:1 NARGS=13 sh "$fixture/tools/macos/series-x-m5-native.sh" --fg --no-fg 'synthetic app.exe'
@@ -48,7 +52,7 @@ check_preset() {
     shift 2
     resolved=$(sh tools/macos/series-x-m5-native.sh "$@" --dry-run 'synthetic app.exe')
     for setting in "MACBOX_PAIRED_MAX_VGPRS=$vgprs" MACBOX_METALFX_FG=0 MACBOX_METAL_RETINA=1 \
-        MACBOX_METAL_MAX_TEX_DIM=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_METAL_HW_RT=0
+        MACBOX_METAL_MAX_TEX_DIM=0 MACBOX_METAL_RT_COMPRESS=0 MACBOX_METAL_HW_RT=0
     do
         printf '%s\n' "$resolved" | grep -Fxq "  $setting"
     done
@@ -58,3 +62,5 @@ check_preset series-x 64
 check_preset series-s 36 --preset high
 
 sh tools/macos/series-x-m5-native.sh --fg --dry-run 'synthetic app.exe' | grep -Fxq '  MACBOX_METALFX_FG=1'
+
+sh tools/macos/series-x-m5-native.sh --rt-compress --dry-run 'synthetic app.exe' | grep -Fxq '  MACBOX_METAL_RT_COMPRESS=1'

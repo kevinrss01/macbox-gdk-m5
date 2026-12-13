@@ -21,6 +21,9 @@ if [ "$MACBOX_FG_AUTO" = 1 ]; then
 fi
 export MACBOX_METAL_INDIRECT_COMPUTE_CUT=1 MACBOX_COLD_UNRESIDENT=0
 export MACBOX_HEAP_DEFER_GUARD=0 MACBOX_PIPELINE_SKIP=0
+# Leave CPU time for the title and audio during cold pipeline compilation.
+export MACBOX_PIPELINE_WORKERS="${MACBOX_PIPELINE_WORKERS:-8}"
+export MACBOX_METAL_COMPILER_JOBS="${MACBOX_METAL_COMPILER_JOBS:-6}"
 # A positive budget opts into dropping uncompiled passes even with SKIP=0.
 unset MACBOX_GRAPHICS_BUDGET_MS MACBOX_COMPUTE_BUDGET_MS
 # Defer CPU-only mappings until GPU use. Limit unused textures, never
@@ -28,5 +31,8 @@ unset MACBOX_GRAPHICS_BUDGET_MS MACBOX_COMPUTE_BUDGET_MS
 export MACBOX_METAL_LAZY_CPU_WRAPS=1 MACBOX_MLOCK_XMEM=0 MACBOX_SPLIT_WRAPS_MB=32
 export MACBOX_TIGHT_HEAPS=1 MACBOX_TEXTURE_UNUSED_MB=96
 export MACBOX_AUDIO_MUTE="${MACBOX_AUDIO_MUTE:-1}"
+# Some clients retain a stale endpoint across Bluetooth changes.
+export MACBOX_AUDIO_FOLLOW_DEFAULT="${MACBOX_AUDIO_FOLLOW_DEFAULT:-1}"
+export MACBOX_AUDIO_DEFAULT_ONLY="${MACBOX_AUDIO_DEFAULT_ONLY:-1}"
 export MACBOX_ONE_PAD="${MACBOX_ONE_PAD:-1}"
-exec ./macbox.sh run --preset quality --retina --window 1280x720 --no-fg --rt-compress --no-fullscreen --fps-hud "$@"
+exec ./macbox.sh run --preset quality --retina --window 1280x720 --no-fg --no-rt-compress --no-fullscreen --fps-hud "$@"
