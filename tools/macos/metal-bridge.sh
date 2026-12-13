@@ -1800,6 +1800,7 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 static int mfx_fg_enabled;
+static void pad_guide_layout_main(void);
 
 // The backing scale of the screen the layer's window is on (2 on Retina
 // displays). winemac leaves the Metal layer at its default scale of 1, so on
@@ -1866,6 +1867,7 @@ static CGSize fit_layer(void)
             layer.drawableSize = pixels;
             fgp_reset_bias();
         }
+        pad_guide_layout_main();
         size = layer.drawableSize;
         fg_query_refresh();
     });
@@ -2872,6 +2874,114 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     os_unfair_lock_unlock(&hud_lock);
 }
 
+// A single main-thread layer above real and interpolated frames. Detach it
+// completely when hidden. No guide textures or commands in the Metal passes.
+static CALayer *pad_guide;
+static CGRect pad_last_bounds;
+
+static void pad_guide_layout_main(void)
+{
+    if (!pad_guide) return;
+    CGRect b = layer.bounds;
+    if (CGRectIsEmpty(b)) return;
+    CGSize size = pad_guide.bounds.size;
+    CGFloat scale = fmin(1, fmin(b.size.width / (size.width + 24), b.size.height / (size.height + 24)));
+    // Keep both overlays along the same edge, away from button prompts.
+    int corner = fps_hud_corner();
+    BOOL right = !(corner & 1);
+    BOOL high = ((corner & 2) == 0) != layer.contentsAreFlipped;
+    CGPoint anchor = CGPointMake(right, high);
+    if (CGRectEqualToRect(pad_last_bounds, b) && CGPointEqualToPoint(pad_guide.anchorPoint, anchor)
+        && pad_guide.geometryFlipped == layer.contentsAreFlipped) return;
+    pad_last_bounds = b;
+    CGFloat gap = 12 * scale;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    pad_guide.geometryFlipped = layer.contentsAreFlipped;
+    pad_guide.anchorPoint = anchor;
+    pad_guide.position = CGPointMake(right ? CGRectGetMaxX(b) - gap : CGRectGetMinX(b) + gap,
+                                     high ? CGRectGetMaxY(b) - gap : CGRectGetMinY(b) + gap);
+    [pad_guide setAffineTransform:CGAffineTransformMakeScale(scale, scale)];
+    [CATransaction commit];
+}
+
+static void pad_guide_toggle_main(void)
+{
+    if (pad_guide) {
+        [pad_guide removeFromSuperlayer];
+        pad_guide = nil;
+        return;
+    }
+
+    NSMutableAttributedString *text = [NSMutableAttributedString new];
+    void (^line)(NSString *, CGFloat, NSColor *) = ^(NSString *s, CGFloat pt, NSColor *color) {
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{
+            NSFontAttributeName: [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: color
+        }]];
+    };
+    line(@"A = ×   B = ○   X = □   Y = △\n", 16, NSColor.whiteColor);
+    // poll_gamepad: the DualShock touchpad click sets View (0x2).
+    // The physical OPTIONS button is GC's primary buttonMenu (0x1).
+    line(@"LB = L1    LT = L2    LS click = L3\n"
+         @"RB = R1    RT = R2    RS click = R3\n"
+         @"View = Touchpad click  Menu = Options\n", 13, [NSColor colorWithWhite:0.93 alpha:1]);
+    line(@"Xbox → DualShock       F6 to hide", 12, [NSColor colorWithSRGBRed:0.55 green:0.85 blue:1 alpha:1]);
+
+    CATextLayer *label = [CATextLayer layer];
+    label.contentsScale = 2;
+    label.alignmentMode = kCAAlignmentCenter;
+    label.string = text;
+    CGSize size = text.size;
+    label.frame = CGRectMake(12, 8, ceil(size.width) + 4, ceil(size.height));
+    pad_last_bounds = CGRectZero;
+    pad_guide = [CALayer layer];
+    pad_guide.bounds = CGRectMake(0, 0, label.bounds.size.width + 24, label.bounds.size.height + 16);
+    pad_guide.cornerRadius = 10;
+    pad_guide.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.06 blue:0.10 alpha:0.86].CGColor;
+    [pad_guide addSublayer:label];
+    pad_guide_layout_main();
+    [layer addSublayer:pad_guide];
+}
+
+static void pad_guide_install_main(BOOL timed)
+{
+    pad_guide_toggle_main();
+    if (timed) {
+        // A manual hide/show during the intro creates a new, persistent card.
+        __weak CALayer *intro = pad_guide;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (pad_guide && pad_guide == intro) pad_guide_toggle_main();
+        });
+    }
+    // Match repeats and key-up to the original press, even if modifiers change.
+    __block BOOL claimed = NO;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) {
+        if (e.keyCode != 97) return e; // physical F6 (fn+F6 on media keyboards)
+        if (e.type == NSEventTypeKeyDown && !e.isARepeat) {
+            NSWindow *gw = mouse_resolve_window_main();
+            NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagOption
+                                      | NSEventModifierFlagControl | NSEventModifierFlagShift;
+            claimed = !(e.modifierFlags & mods) && (!gw || e.window == gw);
+            if (claimed) pad_guide_toggle_main();
+        }
+        return claimed ? nil : e;
+    }];
+}
+
+static void pad_guide_first_frame(id<CAMetalDrawable> drawable)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *opt = getenv("MACBOX_PAD_GUIDE");
+        if (!opt || (strcmp(opt, "1") && strcmp(opt, "always"))) return;
+        BOOL timed = !strcmp(opt, "1");
+        [drawable addPresentedHandler:^(__unused id<MTLDrawable> shown) {
+            dispatch_async(dispatch_get_main_queue(), ^{ pad_guide_install_main(timed); });
+        }];
+    });
+}
+
 static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
@@ -3335,7 +3445,9 @@ static void fgp_note(int kind, double t, double req_hold_s)
 
 static void fgp_watch(id<CAMetalDrawable> d, int kind, double req_hold_s)
 {
-    if (!d || !mfx_fg_enabled) return;
+    if (!d) return;
+    pad_guide_first_frame(d);
+    if (!mfx_fg_enabled) return;
     [d addPresentedHandler:^(id<MTLDrawable> shown) {
         fgp_note(kind, shown.presentedTime, req_hold_s);
     }];

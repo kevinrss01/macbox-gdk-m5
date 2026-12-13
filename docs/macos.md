@@ -208,6 +208,13 @@ performance preset.
 
 ## Controllers & Keyboard/Mouse
 
+Set `MACBOX_PAD_GUIDE=1` for an Xbox-to-DualShock control guide on Metal.
+It appears for eight seconds after the first presentation. Press **F6**
+(**Fn+F6** on a media keyboard) to show or hide it. Set the value to
+`always` to leave the guide visible until dismissed. The guide is off
+by default. It leaves the original prompts and input mapping unchanged.
+Run `sh tools/macos/tests/pad-guide.sh` for the headless macOS tests.
+
 On the Metal backend, MacBox uses macOS Game Controller for native gamepad
 input and Core Haptics for rumble, including DualShock 4 controllers that
 expose haptic actuators. `MACBOX_PAD_RUMBLE=0` disables controller vibration.
