@@ -1800,7 +1800,7 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 static int mfx_fg_enabled;
-static void pad_guide_layout_main(void);
+static void pad_guide_update_main(void);
 
 // The backing scale of the screen the layer's window is on (2 on Retina
 // displays). winemac leaves the Metal layer at its default scale of 1, so on
@@ -1867,7 +1867,7 @@ static CGSize fit_layer(void)
             layer.drawableSize = pixels;
             fgp_reset_bias();
         }
-        pad_guide_layout_main();
+        pad_guide_update_main();
         size = layer.drawableSize;
         fg_query_refresh();
     });
@@ -2655,6 +2655,11 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
     });
 }
 
+static float fps_hud_scale(float target_h)
+{
+    return (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
+}
+
 // MACBOX_FPS_HUD_CORNER picks the overlay's corner: tl (default), tr, bl
 // or br. Bit 0 set puts it on the right, bit 1 at the bottom.
 static int fps_hud_corner(void)
@@ -2850,7 +2855,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     uint32_t max_len = len0 > len1 ? len0 : len1;
     if (len2 > max_len) max_len = len2;
     if (max_len < 1) max_len = 1;
-    float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
+    float sc = fps_hud_scale(target_h);
     if (small && sc > 1.0f) sc *= 0.5f;
     float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
     float box_h = mini ? ((len2 > 0 ? 17.0f : 7.0f) + 6.0f) * sc
@@ -2878,6 +2883,8 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
 // completely when hidden. No guide textures or commands in the Metal passes.
 static CALayer *pad_guide;
 static CGRect pad_last_bounds;
+static CGFloat pad_last_density;
+static BOOL pad_follow_hud;
 
 static void pad_guide_layout_main(void)
 {
@@ -2885,22 +2892,30 @@ static void pad_guide_layout_main(void)
     CGRect b = layer.bounds;
     if (CGRectIsEmpty(b)) return;
     CGSize size = pad_guide.bounds.size;
-    CGFloat scale = fmin(1, fmin(b.size.width / (size.width + 24), b.size.height / (size.height + 24)));
-    // Keep both overlays along the same edge, away from button prompts.
+    CGFloat density = fmax(1, layer.contentsScale);
+    // In linked mode reserve the full three-row HUD, including its compile
+    // line, so the guide stays put as the workload and detail mode change.
+    CGFloat unit = fps_hud_scale(b.size.height * density) / density;
+    CGFloat inset = pad_follow_hud ? fmin(39 * unit, b.size.height - 1) : 0;
+    CGFloat margin = pad_follow_hud ? 6 * unit : 12;
+    CGFloat scale = fmin(1, fmin(b.size.width / (size.width + 2 * margin),
+                               (b.size.height - inset) / (size.height + 2 * margin)));
     int corner = fps_hud_corner();
-    BOOL right = !(corner & 1);
+    BOOL right = pad_follow_hud ? (corner & 1) : !(corner & 1);
     BOOL high = ((corner & 2) == 0) != layer.contentsAreFlipped;
     CGPoint anchor = CGPointMake(right, high);
-    if (CGRectEqualToRect(pad_last_bounds, b) && CGPointEqualToPoint(pad_guide.anchorPoint, anchor)
+    if (pad_last_density == density && CGRectEqualToRect(pad_last_bounds, b)
+        && CGPointEqualToPoint(pad_guide.anchorPoint, anchor)
         && pad_guide.geometryFlipped == layer.contentsAreFlipped) return;
     pad_last_bounds = b;
-    CGFloat gap = 12 * scale;
+    pad_last_density = density;
+    CGFloat gap = margin * scale;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     pad_guide.geometryFlipped = layer.contentsAreFlipped;
     pad_guide.anchorPoint = anchor;
     pad_guide.position = CGPointMake(right ? CGRectGetMaxX(b) - gap : CGRectGetMinX(b) + gap,
-                                     high ? CGRectGetMaxY(b) - gap : CGRectGetMinY(b) + gap);
+                                     high ? CGRectGetMaxY(b) - gap - inset : CGRectGetMinY(b) + gap + inset);
     [pad_guide setAffineTransform:CGAffineTransformMakeScale(scale, scale)];
     [CATransaction commit];
 }
@@ -2920,7 +2935,16 @@ static void pad_guide_toggle_main(void)
             NSForegroundColorAttributeName: color
         }]];
     };
-    line(@"A = ×   B = ○   X = □   Y = △\n", 16, NSColor.whiteColor);
+    // Use the physical button colors only on the DualShock shapes.
+    line(@"A = ", 16, NSColor.whiteColor);
+    line(@"×", 18, [NSColor colorWithSRGBRed:0.46 green:0.75 blue:1 alpha:1]);
+    line(@"   B = ", 16, NSColor.whiteColor);
+    line(@"○", 18, [NSColor colorWithSRGBRed:1 green:0.48 blue:0.46 alpha:1]);
+    line(@"   X = ", 16, NSColor.whiteColor);
+    line(@"□", 18, [NSColor colorWithSRGBRed:1 green:0.60 blue:0.88 alpha:1]);
+    line(@"   Y = ", 16, NSColor.whiteColor);
+    line(@"△", 18, [NSColor colorWithSRGBRed:0.42 green:0.95 blue:0.76 alpha:1]);
+    line(@"\n", 16, NSColor.whiteColor);
     // poll_gamepad: the DualShock touchpad click sets View (0x2).
     // The physical OPTIONS button is GC's primary buttonMenu (0x1).
     line(@"LB = L1    LT = L2    LS click = L3\n"
@@ -2944,9 +2968,22 @@ static void pad_guide_toggle_main(void)
     [layer addSublayer:pad_guide];
 }
 
-static void pad_guide_install_main(BOOL timed)
+// The FPS state is also controlled by the original HUD shortcuts. In
+// linked mode use that single visibility flag, including on the first frame.
+static void pad_guide_update_main(void)
 {
-    pad_guide_toggle_main();
+    if (pad_follow_hud && (pad_guide != nil) != fps_overlay_enabled()) {
+        pad_guide_toggle_main();
+    } else {
+        pad_guide_layout_main();
+    }
+}
+
+static void pad_guide_install_main(BOOL timed, BOOL linked)
+{
+    pad_follow_hud = linked;
+    if (linked) pad_guide_update_main();
+    else pad_guide_toggle_main();
     if (timed) {
         // A manual hide/show during the intro creates a new, persistent card.
         __weak CALayer *intro = pad_guide;
@@ -2963,7 +3000,12 @@ static void pad_guide_install_main(BOOL timed)
             NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagOption
                                       | NSEventModifierFlagControl | NSEventModifierFlagShift;
             claimed = !(e.modifierFlags & mods) && (!gw || e.window == gw);
-            if (claimed) pad_guide_toggle_main();
+            if (claimed && linked) {
+                fps_overlay_toggle();
+                pad_guide_update_main();
+            } else if (claimed) {
+                pad_guide_toggle_main();
+            }
         }
         return claimed ? nil : e;
     }];
@@ -2974,10 +3016,12 @@ static void pad_guide_first_frame(id<CAMetalDrawable> drawable)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *opt = getenv("MACBOX_PAD_GUIDE");
-        if (!opt || (strcmp(opt, "1") && strcmp(opt, "always"))) return;
+        if (!opt) return;
         BOOL timed = !strcmp(opt, "1");
+        BOOL linked = !strcmp(opt, "hud");
+        if (!timed && !linked && strcmp(opt, "always")) return;
         [drawable addPresentedHandler:^(__unused id<MTLDrawable> shown) {
-            dispatch_async(dispatch_get_main_queue(), ^{ pad_guide_install_main(timed); });
+            dispatch_async(dispatch_get_main_queue(), ^{ pad_guide_install_main(timed, linked); });
         }];
     });
 }

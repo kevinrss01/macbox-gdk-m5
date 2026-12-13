@@ -7,8 +7,8 @@ repo=$(CDPATH='' cd -- "$here/../../.." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/macbox-pad.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/tools/macos/tests" "$tmp/home"
-for file in metal-bridge.sh metal-bridge-submit.sh metal-bridge-fg-auto.sh metal-barrier-batch.sh; do
-    cp "$repo/tools/macos/$file" "$tmp/tools/macos/"
+for file in "$repo"/tools/macos/metal-bridge*.sh "$repo"/tools/macos/metal-barrier-batch.sh; do
+    cp "$file" "$tmp/tools/macos/"
 done
 cp "$repo/tools/macos/tests/fps-hud-corner.sh" "$tmp/tools/macos/tests/"
 input="$repo/crates/gdk-hle/src/modules/gameinput.rs"
@@ -72,6 +72,8 @@ static dispatch_block_t expiry;
 #define dispatch_after(t, q, block) do { assert(!expiry && (t) == 8 * NSEC_PER_SEC); \
     assert((q) == dispatch_get_main_queue()); expiry = (block); } while (0)
 OBJC
+    sed -n '/^static _Atomic int fps_overlay_state = -1;$/,/^\/\/ HUD detail mode/p' "$bridge"
+    sed -n '/^static float fps_hud_scale(float target_h)$/,/^}/p' "$bridge"
     sed -n '/^static int fps_hud_corner(void)$/,/^}/p' "$bridge"
     sed -n '/^static CALayer \*pad_guide;$/,/^static id<MTLRenderPipelineState> make_present_pipeline(void)$/p' "$bridge" | sed '$d'
     sed -n '/^static void fgp_watch(/,/^}/p' "$bridge"
@@ -79,6 +81,7 @@ OBJC
 static void check_visible(BOOL visible) {
     assert(layer.sublayers.count == (NSUInteger)visible);
     assert((pad_guide != nil) == visible);
+    if (pad_follow_hud) assert(fps_overlay_enabled() == visible);
     if (visible) {
         assert(pad_guide.superlayer == layer);
         assert(CGRectContainsRect(layer.bounds, pad_guide.frame));
@@ -117,8 +120,19 @@ int main(int argc, char **argv) {
         assert(presented);
         presented(frame);
         presented = nil;
+        BOOL linked = !strcmp(argv[1], "hud") || !strcmp(argv[1], "hud-on");
+        assert(pad_follow_hud == linked);
+        assert(filter && ((expiry != nil) == (!linked && strcmp(argv[1], "always") != 0)));
+        Key *e = [Key new];
+        e.window = game;
+        e.keyCode = 97;
+        if (!strcmp(argv[1], "hud")) {
+            check_visible(NO);
+            press(e, NSEventModifierFlagCommand, NO);
+            check_visible(NO);
+            press(e, NSEventModifierFlagFunction, YES);
+        }
         check_visible(YES);
-        assert(filter && ((expiry != nil) == (strcmp(argv[1], "always") != 0)));
         CATextLayer *label = pad_guide.sublayers.firstObject;
         NSAttributedString *text = label.string;
         for (NSString *s in @[@"A = ×", @"B = ○", @"X = □", @"Y = △", @"LB = L1", @"RB = R1",
@@ -127,7 +141,27 @@ int main(int argc, char **argv) {
             assert([text.string containsString:s]);
         assert(text.size.width <= label.bounds.size.width && text.size.height <= label.bounds.size.height);
         int c = fps_hud_corner();
-        assert((CGRectGetMidX(pad_guide.frame) > 640) == !(c & 1));
+        NSMutableSet *colors = [NSMutableSet set];
+        for (NSString *shape in @[@"×", @"○", @"□", @"△"])
+            [colors addObject:[text attribute:NSForegroundColorAttributeName
+                                     atIndex:[text.string rangeOfString:shape].location effectiveRange:nil]];
+        assert(colors.count == 4);
+        assert((CGRectGetMidX(pad_guide.frame) > 640) == (linked ? (c & 1) : !(c & 1)));
+        if (linked) {
+            for (int density = 1; density <= 2; ++density) {
+                layer.contentsScale = density;
+                pad_guide_update_main();
+                CGFloat margin = (c & 2) ? CGRectGetMinY(pad_guide.frame) : 720 - CGRectGetMaxY(pad_guide.frame);
+                assert(margin >= 39 * fps_hud_scale(720 * density) / density);
+                check_visible(YES);
+            }
+            fps_overlay_toggle(); // existing FPS shortcut, synchronized on resize/present
+            pad_guide_update_main();
+            check_visible(NO);
+            fps_overlay_toggle();
+            pad_guide_update_main();
+            check_visible(YES);
+        }
         assert((CGRectGetMidY(pad_guide.frame) > 360) == ((c & 2) == 0));
         layer.geometryFlipped = YES;
         pad_guide_layout_main();
@@ -135,8 +169,6 @@ int main(int argc, char **argv) {
         layer.bounds = CGRectMake(0, 0, 210, 80);
         pad_guide_layout_main();
         check_visible(YES);
-        Key *e = [Key new];
-        e.window = game;
         for (int k = 0; k < 128; ++k) {
             if (k == 97) continue;
             e.keyCode = k;
@@ -169,6 +201,7 @@ int main(int argc, char **argv) {
         check_visible(YES);
         press(e, 0, YES);
         check_visible(NO);
+        if (!linked) assert(!fps_overlay_enabled());
     }
     return 0;
 }
@@ -176,7 +209,8 @@ OBJC
 } > check.m
 /usr/bin/clang -mmacosx-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror check.m \
     -framework AppKit -framework QuartzCore -framework Metal -o check
-unset MACBOX_PAD_GUIDE MACBOX_FPS_HUD_CORNER
+unset MACBOX_PAD_GUIDE MACBOX_FPS_HUD_CORNER MACBOX_METAL_FPS_OVERLAY
+export MACBOX_FPS_HUD=0
 ./check off
 MACBOX_PAD_GUIDE=0 ./check off
 MACBOX_PAD_GUIDE='' ./check off
@@ -184,6 +218,8 @@ MACBOX_PAD_GUIDE=invalid ./check off
 MACBOX_PAD_GUIDE=always ./check always
 for corner in tl tr bl br; do
     MACBOX_FPS_HUD_CORNER=$corner MACBOX_PAD_GUIDE=1 ./check timeout
+    MACBOX_FPS_HUD_CORNER=$corner MACBOX_PAD_GUIDE=hud ./check hud
+    MACBOX_FPS_HUD_CORNER=$corner MACBOX_PAD_GUIDE=hud MACBOX_METAL_FPS_OVERLAY=1 ./check hud-on
 done
 MACBOX_PAD_GUIDE=1 ./check manual
 WINE_SIGNING_IDENTITY=- MACBOX_BRIDGE_ARCH="${MACBOX_BRIDGE_ARCH:-$(uname -m)}" sh "$bridge" "$tmp/build" none
