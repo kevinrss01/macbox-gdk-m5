@@ -637,6 +637,12 @@ pub(crate) fn unregister_lazy_phys_handle(handle: Handle) {
     }
 }
 
+/// Whether `handle` is a lazy section that no GPU work has made resident yet.
+#[cfg(test)]
+fn lazy_phys_pending(handle: Handle) -> bool {
+    LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&handle))
+}
+
 #[inline]
 pub(crate) fn promote_lazy_phys_handle(handle: Handle) {
     if LAZY_PHYS_COUNT.load(Ordering::Acquire) == 0 {
@@ -990,9 +996,9 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
     }
     let now = crate::frame::current();
     let (wrap, new_handle) = if same_section {
-        // A multi-slice root can be the first user of this heap. Unlike
-        // translate_checked, this path has not called place_in on a slice.
-        // Promote once here, before publishing a span that cache hits reuse.
+        // Unlike `translate_checked`, nothing here has been through `place_in`,
+        // so a lazy section may still be outside the residency set. Once, before
+        // the span is published: cache hits then reuse it as it is.
         promote_lazy_phys_handle(first_handle);
         (
             Wrap {
@@ -3830,37 +3836,38 @@ mod tests {
     }
 
     #[test]
-    fn first_root_view_makes_a_physical_heap_resident() {
-        let name = "first_root_view_makes_a_physical_heap_resident";
+    fn a_root_view_across_slices_makes_their_lazy_section_resident() {
+        let name = "a_root_view_across_slices_makes_their_lazy_section_resident";
         if super::super::metal().is_none() || !crate::watch::wine_darwin() {
-            println!("SKIPPED {name}: requires the Metal bridge and macOS Wine");
+            println!("SKIPPED {name}: requires the Metal bridge under macOS Wine");
             return;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         const PAGE: usize = 64 << 10;
-        let heap = crate::alias::MetalPhysicalHeap::new(2 * PAGE).expect("physical heap");
-        // SAFETY: Fresh allocation. Leave a gap in WRAPS on both sides so the
-        // root view cannot coalesce with an unrelated neighboring allocation.
-        let region = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!region.is_null());
-        let base = region as usize + PAGE;
-        for offset in [0, PAGE] {
-            // SAFETY: Both views are inside region and heap outlives them.
-            assert!(unsafe { heap.alias_view(base + offset, offset, PAGE) });
-            let (handle, off, gpu) = heap.slice(offset);
-            wrap_slice(base + offset, PAGE, handle, off, gpu);
+        let heap = crate::alias::MetalPhysicalHeap::new(2 * PAGE).expect("MetalPhysicalHeap");
+        // A spare page on each side, so no unrelated wrap can join the span.
+        // SAFETY: fresh VA range, its middle two pages remapped onto `heap`.
+        let region = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(region, 0);
+        let base = region + PAGE;
+        for k in 0..2 {
+            // SAFETY: our committed view, `heap` outlives it.
+            assert!(unsafe { heap.alias_view(base + k * PAGE, k * PAGE, PAGE) }, "alias_view page {k}");
+            let (handle, off, gpu) = heap.slice(k * PAGE);
+            wrap_slice(base + k * PAGE, PAGE, handle, off, gpu);
         }
+        let section = heap.slice(0).0;
+        assert!(lazy_phys_pending(section), "nothing has used the section yet");
 
-        // Ordinary translation would promote the backing via the first slice
-        // and mask the case where a root span is the first GPU consumer.
-        let root = translate_root_view(base as u64).expect("root spanning both slices");
-        let pending = LAZY_PHYS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&root.handle));
+        let place = translate_root_view(base as u64).expect("a span over both slices");
+        assert_eq!(place.handle, section);
+        assert_eq!(place.left, 2 * PAGE, "the view does not reach across both slices");
+        let pending = lazy_phys_pending(section);
+
         unwrap(base, 2 * PAGE);
-        // SAFETY: All views into this allocation have been removed.
-        unsafe { VirtualFree(region, 0, MEM_RELEASE) };
-        assert_eq!(root.handle, heap.slice(0).0);
-        assert_eq!(root.left, 2 * PAGE);
-        assert!(!pending, "root span left its physical heap nonresident");
+        // SAFETY: our reservation, no longer mapped by the registry.
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+        assert!(!pending, "the GPU was handed a section outside the residency set");
     }
 
     #[test]

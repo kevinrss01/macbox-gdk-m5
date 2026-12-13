@@ -251,7 +251,40 @@ static NTSTATUS submit(void *p)
         // An indirect-argument barrier (no K_BARRIER_NO_IND) since the last
         // MACBOX_METAL_INDIRECT_COMPUTE_CUT commit: only then can earlier work in
         // this command buffer have produced arguments the title wants ordered.
+        // 0 = none, 1 = full/untracked barrier (cut before any indirect compute),
+        // 2 = exact buffer handles recorded in `ind_cut_res[0..ind_cut_res_n]`.
         int ind_cut_barrier = 0;
+        u64 ind_cut_res[32];
+        size_t ind_cut_res_n = 0;
+#define NOTE_IND_CUT(hdr_, rp_, rn_) do { \
+            if (!((hdr_) & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut && ind_cut_barrier != 1) { \
+                u64 _nr = (rn_); \
+                if (_nr == 0) { \
+                    ind_cut_barrier = 1; \
+                    ind_cut_res_n = 0; \
+                } else { \
+                    const u64 *_rp = (rp_); \
+                    ind_cut_barrier = 2; \
+                    for (u64 _ri = 0; _ri < _nr; _ri++) { \
+                        u64 _h = _rp[_ri]; \
+                        if (!_h) { ind_cut_barrier = 1; ind_cut_res_n = 0; break; } \
+                        int _seen = 0; \
+                        for (size_t _si = 0; _si < ind_cut_res_n; _si++) { \
+                            if (ind_cut_res[_si] == _h) { _seen = 1; break; } \
+                        } \
+                        if (!_seen) { \
+                            if (ind_cut_res_n < 32) { \
+                                ind_cut_res[ind_cut_res_n++] = _h; \
+                            } else { \
+                                ind_cut_barrier = 1; \
+                                ind_cut_res_n = 0; \
+                                break; \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+        } while (0)
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
@@ -460,6 +493,8 @@ static NTSTATUS submit(void *p)
             commands = nil; \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
+            ind_cut_barrier = 0; \
+            ind_cut_res_n = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -482,6 +517,8 @@ static NTSTATUS submit(void *p)
             WAIT_FOR_MFX_DEPS(commands); \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
+            ind_cut_barrier = 0; \
+            ind_cut_res_n = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -687,17 +724,26 @@ static NTSTATUS submit(void *p)
                     // Only after an indirect-argument barrier: a run of indirect
                     // dispatches behind one barrier commits once, not once each.
                     if (indirect_compute_cut && ind_cut_barrier && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
-                        ind_cut_barrier = 0;
-                        FLUSH_PRE_MFX();
-                        // No event waits here (unlike after MetalFX): those drain the GPU on
-                        // every such dispatch. This queue runs its command buffers in order,
-                        // and the fences the committed encoders updated still order the
-                        // next encoder's work after theirs.
-                        commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
-                        cb_encoded = 0;
-                        cb_wrote_buf_since_cut = 0;
-                        cb_fence_armed = 1;
-                        rfence_armed = 1;
+                        int need_cut = (ind_cut_barrier == 1);
+                        if (!need_cut) {
+                            for (size_t _si = 0; _si < ind_cut_res_n; _si++) {
+                                if (ind_cut_res[_si] == o[1]) { need_cut = 1; break; }
+                            }
+                        }
+                        if (need_cut) {
+                            ind_cut_barrier = 0;
+                            ind_cut_res_n = 0;
+                            FLUSH_PRE_MFX();
+                            // No event waits here (unlike after MetalFX): those drain the GPU on
+                            // every such dispatch. This queue runs its command buffers in order,
+                            // and the fences the committed encoders updated still order the
+                            // next encoder's work after theirs.
+                            commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
+                            cb_encoded = 0;
+                            cb_wrote_buf_since_cut = 0;
+                            cb_fence_armed = 1;
+                            rfence_armed = 1;
+                        }
                     }
                     COMPUTE
                     if (direct_dispatch(o, direct_ind_c)) {
@@ -1073,7 +1119,7 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_BARRIER: {
-                if (!(header & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                NOTE_IND_CUT(header, o, (len > 1 && len <= 9) ? (len - 1) : 0);
                 if (compute && compute_dirty) {
                     u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
                         compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
@@ -1230,7 +1276,7 @@ static NTSTATUS submit(void *p)
                                 }
                                 if (!(nh & K_BARRIER_NO_IND)) {
                                     ind_c_saw_barrier = 1;
-                                    if (cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                                    NOTE_IND_CUT(nh, w + at + len + 1, (nl > 1 && nl <= 9) ? (nl - 1) : 0);
                                 }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
@@ -3548,6 +3594,7 @@ static NTSTATUS submit(void *p)
 #undef START_POST_MFX_CB
 #undef WAIT_FOR_MFX_DEPS
 #undef FLUSH_PRE_MFX
+#undef NOTE_IND_CUT
 #undef FG_SNAP_RUN
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
@@ -6154,16 +6201,37 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
     if (for_exit && !revoked) {
-        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:250];
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:250];
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:100];
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:100];
+        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:2500];
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:2500];
+        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:300];
+        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:300];
+        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) [ap_done_ev waitUntilSignaledValue:ap_done_seq timeoutMS:500];
         all_drained = 1;
         if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
         if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
         if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
         if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
+        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) all_drained = 0;
     }
+
+    // Ensure async present worker is idle before ending residency so it cannot
+    // submit a command buffer referencing unresident allocations during exit.
+    if (for_exit && ap_started && trylock_mutex_ms(&ap_lock, 300)) {
+        u64 ap_deadline = now_ns() + 300000000ull;
+        while (ap_working && now_ns() < ap_deadline) {
+            pthread_mutex_unlock(&ap_lock);
+            usleep(2000);
+            if (!trylock_mutex_ms(&ap_lock, 50)) goto ap_done_wait;
+        }
+        ap_has_job = 0;
+        ap_pending.out_c = nil;
+        ap_pending.cur_c = nil;
+        ap_pending.ov_c = nil;
+        ap_pending.pov_c = nil;
+        ap_pending.pipe = nil;
+        pthread_mutex_unlock(&ap_lock);
+    }
+ap_done_wait:
 
     s0 = last_serial;
     d0 = last_direct_serial;
@@ -6174,7 +6242,14 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
-    bumped += (u64)order_release(queue_order_seq + 1024);
+    // During process exit, never submit a fresh `order_recovery_queue` command
+    // buffer via `order_release` right before ending residency and exiting:
+    // an unwaited CB on exit can wedge AGXDeviceUserClient in kernel `?E`.
+    if (!for_exit && (!all_drained || revoked)) {
+        bumped += (u64)order_release(queue_order_seq + 1024);
+    } else {
+        bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
+    }
     bumped += (u64)bump_shared_event(compute_order_event, compute_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
@@ -6183,14 +6258,21 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     bumped += (u64)bump_shared_event(ap_done_ev, ap_done_seq + 1024);
     if (s0 > 0) mark_serial_done(s0);
 
-    if ((!all_drained || revoked) && bumped > 0) {
+    if (for_exit && !all_drained && !revoked) {
+        // Give any CBs unblocked by the event bumps a chance to retire cleanly
+        // before detaching residency sets or dropping heap references.
+        usleep(100000);
+        all_drained = 1;
+        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
+    } else if ((!all_drained || revoked) && bumped > 0) {
         usleep(25000);
     }
 
     if (atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
-        id<MTLCommandQueue> queues[3] = { queue, compute_queue, rt_queue };
+        id<MTLCommandQueue> queues[4] = { queue, compute_queue, rt_queue, ap_queue };
         id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
-        for (int qi = 0; qi < 3; qi++) {
+        for (int qi = 0; qi < 4; qi++) {
             if (!queues[qi]) continue;
             for (int si = 0; si < 4; si++) {
                 if (sets[si]) [queues[qi] removeResidencySet:sets[si]];
@@ -6206,8 +6288,10 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
             for (int si = 0; si < 4; si++) {
                 if (sets[si]) {
                     [sets[si] endResidency];
-                    [sets[si] removeAllAllocations];
-                    [sets[si] commit];
+                    if (all_drained || !for_exit) {
+                        [sets[si] removeAllAllocations];
+                        [sets[si] commit];
+                    }
                 }
             }
             residency_added = 0;
@@ -6221,6 +6305,19 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
             ended_res = 1;
         }
         os_unfair_lock_unlock(&residency_lock);
+    }
+    if (for_exit && all_drained) {
+        if (trylock_unfair_ms(&tex_heap_lock, 200)) {
+            [tex_heaps removeAllObjects];
+            [tex_heaps_small removeAllObjects];
+            [rt_heaps removeAllObjects];
+            [rt_heaps_small removeAllObjects];
+            os_unfair_lock_unlock(&tex_heap_lock);
+        }
+        if (trylock_unfair_ms(&buf_heap_lock, 200)) {
+            [buf_heaps removeAllObjects];
+            os_unfair_lock_unlock(&buf_heap_lock);
+        }
     }
 
     static _Atomic int app_nap_ended;
@@ -6275,6 +6372,69 @@ static void metal_bridge_destructor(void)
             teardown_gpu_state("library unload", 1, NULL, NULL, NULL);
         }
     }
+}
+
+// Async-signal-safe SIGTERM/SIGINT/SIGHUP GPU teardown: Wine's default signal
+// path terminates without running destructors, which leaves active Metal
+// residency sets and MTLSharedEvent waits wedged in AGXDeviceUserClient (?E).
+// Catching termination signals via a self-pipe lets a normal thread drain
+// in-flight work, bump all shared events, and end residency cleanly before exit.
+static int teardown_sig_pipe[2] = { -1, -1 };
+static _Atomic int teardown_sig_installed;
+
+static void teardown_sig_handler(int sig)
+{
+    unsigned char b = (unsigned char)(sig & 0xff);
+    int fd = teardown_sig_pipe[1];
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, &b, 1);
+        (void)ignored;
+    }
+}
+
+static void *teardown_sig_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("macbox metal sigwait");
+    unsigned char sig = 0;
+    for (;;) {
+        ssize_t n = read(teardown_sig_pipe[0], &sig, 1);
+        if (n == 1) break;
+        if (n < 0 && errno == EINTR) continue;
+        return NULL;
+    }
+    @autoreleasepool {
+        teardown_gpu_state("signal", 1, NULL, NULL, NULL);
+    }
+    _exit(128 + (int)sig);
+}
+
+static void install_signal_teardown_once(void)
+{
+    if (atomic_exchange(&teardown_sig_installed, 1) != 0) return;
+    if (pipe(teardown_sig_pipe) != 0) {
+        teardown_sig_pipe[0] = teardown_sig_pipe[1] = -1;
+        return;
+    }
+    fcntl(teardown_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(teardown_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(teardown_sig_pipe[1], F_GETFL, 0);
+    if (fl >= 0) fcntl(teardown_sig_pipe[1], F_SETFL, fl | O_NONBLOCK);
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, teardown_sig_thread, NULL) == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = teardown_sig_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
+    }
+    pthread_attr_destroy(&attr);
 }
 
 // 27: alias `[src, src + size)` onto `[target, target + size)` in this task via mach_vm_remap.

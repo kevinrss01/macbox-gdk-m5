@@ -64,6 +64,7 @@ cat <<'OBJC'
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <notify.h>
 #include <objc/message.h>
@@ -202,6 +203,7 @@ static int order_release(u64 seq)
     return bumped;
 }
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
+static void install_signal_teardown_once(void);
 static void gpu_error(NSError *e)
 {
     if (e && [e.domain isEqualToString:MTLCommandBufferErrorDomain]
@@ -1650,6 +1652,7 @@ static NTSTATUS init(void *p)
             const char *mute = getenv("MACBOX_AUDIO_MUTE");
             if (mute && strcmp(mute, "1") == 0) set_title_audible(0, "MACBOX_AUDIO_MUTE=1");
             device = MTLCreateSystemDefaultDevice();
+            install_signal_teardown_once();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             queue_order_event = [device newSharedEvent];
