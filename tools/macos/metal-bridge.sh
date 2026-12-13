@@ -55,7 +55,6 @@ cat <<'OBJC'
 #define MACBOX_HAVE_MFX_FG 0
 #endif
 #import <QuartzCore/QuartzCore.h>
-#import <CoreAudio/CoreAudio.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
@@ -1610,28 +1609,6 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 
 static void mfx_fg_init(void);
 
-// Whether macOS plays this process's sound (kAudioHardwarePropertyProcessIsAudible):
-// MACBOX_AUDIO_MUTE=1 starts with it off, and the M key turns it off and on.
-// The title's audio keeps running either way, so its timing is unchanged.
-static _Atomic int title_audible = 1;
-static void set_title_audible(int audible, const char *why)
-{
-    UInt32 value = audible ? 1 : 0;
-    AudioObjectPropertyAddress address = {
-        kAudioHardwarePropertyProcessIsAudible,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain,
-    };
-    OSStatus status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, sizeof(value), &value);
-    if (status == noErr) {
-        atomic_store(&title_audible, audible);
-        fprintf(stderr, "macbox_metal: sound %s (%s)\n", audible ? "on" : "off", why);
-    } else {
-        fprintf(stderr, "macbox_metal: macOS refused to turn this process's sound %s (%s, OSStatus %d)\n",
-                audible ? "on" : "off", why, (int)status);
-    }
-}
-
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks, host_flags; char cache[1024]; char name[64]; char err[128]; u64 archive_write; u64 gpu_family; };
@@ -1649,8 +1626,6 @@ static NTSTATUS init(void *p)
         if (!device) {
             if (error_info_level() >= 2)
                 fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
-            const char *mute = getenv("MACBOX_AUDIO_MUTE");
-            if (mute && strcmp(mute, "1") == 0) set_title_audible(0, "MACBOX_AUDIO_MUTE=1");
             device = MTLCreateSystemDefaultDevice();
             install_signal_teardown_once();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
@@ -1800,7 +1775,6 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 static int mfx_fg_enabled;
-static void pad_guide_update_main(void);
 
 // The backing scale of the screen the layer's window is on (2 on Retina
 // displays). winemac leaves the Metal layer at its default scale of 1, so on
@@ -1867,7 +1841,6 @@ static CGSize fit_layer(void)
             layer.drawableSize = pixels;
             fgp_reset_bias();
         }
-        pad_guide_update_main();
         size = layer.drawableSize;
         fg_query_refresh();
     });
@@ -2099,14 +2072,6 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskSwipe
         | NSEventMaskKeyDown;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
-        // M turns the title's sound off and on, once per press; the title
-        // sees neither the key nor its repeats.
-        if (event.type == NSEventTypeKeyDown
-            && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))
-            && [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"m"]) {
-            if (!event.isARepeat) set_title_audible(!atomic_load(&title_audible), "M key");
-            return nil;
-        }
         // The key left of 1 (` on ANSI, § / ^ on ISO keyboards; key codes 50
         // and 10) toggles the FPS HUD, while fn+F7 (key code 98) cycles its
         // detail modes; swallowed so the title never sees them. Neither
@@ -2655,11 +2620,6 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
     });
 }
 
-static float fps_hud_scale(float target_h)
-{
-    return (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
-}
-
 // MACBOX_FPS_HUD_CORNER picks the overlay's corner: tl (default), tr, bl
 // or br. Bit 0 set puts it on the right, bit 1 at the bottom.
 static int fps_hud_corner(void)
@@ -2855,7 +2815,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     uint32_t max_len = len0 > len1 ? len0 : len1;
     if (len2 > max_len) max_len = len2;
     if (max_len < 1) max_len = 1;
-    float sc = fps_hud_scale(target_h);
+    float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
     if (small && sc > 1.0f) sc *= 0.5f;
     float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
     float box_h = mini ? ((len2 > 0 ? 17.0f : 7.0f) + 6.0f) * sc
@@ -2877,153 +2837,6 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
     }
     os_unfair_lock_unlock(&hud_lock);
-}
-
-// A single main-thread layer above real and interpolated frames. Detach it
-// completely when hidden. No guide textures or commands in the Metal passes.
-static CALayer *pad_guide;
-static CGRect pad_last_bounds;
-static CGFloat pad_last_density;
-static BOOL pad_follow_hud;
-
-static void pad_guide_layout_main(void)
-{
-    if (!pad_guide) return;
-    CGRect b = layer.bounds;
-    if (CGRectIsEmpty(b)) return;
-    CGSize size = pad_guide.bounds.size;
-    CGFloat density = fmax(1, layer.contentsScale);
-    // In linked mode reserve the full three-row HUD, including its compile
-    // line, so the guide stays put as the workload and detail mode change.
-    CGFloat unit = fps_hud_scale(b.size.height * density) / density;
-    CGFloat inset = pad_follow_hud ? fmin(39 * unit, b.size.height - 1) : 0;
-    CGFloat margin = pad_follow_hud ? 6 * unit : 12;
-    CGFloat scale = fmin(1, fmin(b.size.width / (size.width + 2 * margin),
-                               (b.size.height - inset) / (size.height + 2 * margin)));
-    int corner = fps_hud_corner();
-    BOOL right = pad_follow_hud ? (corner & 1) : !(corner & 1);
-    BOOL high = ((corner & 2) == 0) != layer.contentsAreFlipped;
-    CGPoint anchor = CGPointMake(right, high);
-    if (pad_last_density == density && CGRectEqualToRect(pad_last_bounds, b)
-        && CGPointEqualToPoint(pad_guide.anchorPoint, anchor)
-        && pad_guide.geometryFlipped == layer.contentsAreFlipped) return;
-    pad_last_bounds = b;
-    pad_last_density = density;
-    CGFloat gap = margin * scale;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    pad_guide.geometryFlipped = layer.contentsAreFlipped;
-    pad_guide.anchorPoint = anchor;
-    pad_guide.position = CGPointMake(right ? CGRectGetMaxX(b) - gap : CGRectGetMinX(b) + gap,
-                                     high ? CGRectGetMaxY(b) - gap - inset : CGRectGetMinY(b) + gap + inset);
-    [pad_guide setAffineTransform:CGAffineTransformMakeScale(scale, scale)];
-    [CATransaction commit];
-}
-
-static void pad_guide_toggle_main(void)
-{
-    if (pad_guide) {
-        [pad_guide removeFromSuperlayer];
-        pad_guide = nil;
-        return;
-    }
-
-    NSMutableAttributedString *text = [NSMutableAttributedString new];
-    void (^line)(NSString *, CGFloat, NSColor *) = ^(NSString *s, CGFloat pt, NSColor *color) {
-        [text appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{
-            NSFontAttributeName: [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: color
-        }]];
-    };
-    // Use the physical button colors only on the DualShock shapes.
-    line(@"A = ", 16, NSColor.whiteColor);
-    line(@"×", 18, [NSColor colorWithSRGBRed:0.46 green:0.75 blue:1 alpha:1]);
-    line(@"   B = ", 16, NSColor.whiteColor);
-    line(@"○", 18, [NSColor colorWithSRGBRed:1 green:0.48 blue:0.46 alpha:1]);
-    line(@"   X = ", 16, NSColor.whiteColor);
-    line(@"□", 18, [NSColor colorWithSRGBRed:1 green:0.60 blue:0.88 alpha:1]);
-    line(@"   Y = ", 16, NSColor.whiteColor);
-    line(@"△", 18, [NSColor colorWithSRGBRed:0.42 green:0.95 blue:0.76 alpha:1]);
-    line(@"\n", 16, NSColor.whiteColor);
-    // poll_gamepad: the DualShock touchpad click sets View (0x2).
-    // The physical OPTIONS button is GC's primary buttonMenu (0x1).
-    line(@"LB = L1    LT = L2    LS click = L3\n"
-         @"RB = R1    RT = R2    RS click = R3\n"
-         @"View = Touchpad click  Menu = Options\n", 13, [NSColor colorWithWhite:0.93 alpha:1]);
-    line(@"Xbox → DualShock       F6 to hide", 12, [NSColor colorWithSRGBRed:0.55 green:0.85 blue:1 alpha:1]);
-
-    CATextLayer *label = [CATextLayer layer];
-    label.contentsScale = 2;
-    label.alignmentMode = kCAAlignmentCenter;
-    label.string = text;
-    CGSize size = text.size;
-    label.frame = CGRectMake(12, 8, ceil(size.width) + 4, ceil(size.height));
-    pad_last_bounds = CGRectZero;
-    pad_guide = [CALayer layer];
-    pad_guide.bounds = CGRectMake(0, 0, label.bounds.size.width + 24, label.bounds.size.height + 16);
-    pad_guide.cornerRadius = 10;
-    pad_guide.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.06 blue:0.10 alpha:0.86].CGColor;
-    [pad_guide addSublayer:label];
-    pad_guide_layout_main();
-    [layer addSublayer:pad_guide];
-}
-
-// The FPS state is also controlled by the original HUD shortcuts. In
-// linked mode use that single visibility flag, including on the first frame.
-static void pad_guide_update_main(void)
-{
-    if (pad_follow_hud && (pad_guide != nil) != fps_overlay_enabled()) {
-        pad_guide_toggle_main();
-    } else {
-        pad_guide_layout_main();
-    }
-}
-
-static void pad_guide_install_main(BOOL timed, BOOL linked)
-{
-    pad_follow_hud = linked;
-    if (linked) pad_guide_update_main();
-    else pad_guide_toggle_main();
-    if (timed) {
-        // A manual hide/show during the intro creates a new, persistent card.
-        __weak CALayer *intro = pad_guide;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (pad_guide && pad_guide == intro) pad_guide_toggle_main();
-        });
-    }
-    // Match repeats and key-up to the original press, even if modifiers change.
-    __block BOOL claimed = NO;
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) {
-        if (e.keyCode != 97) return e; // physical F6 (fn+F6 on media keyboards)
-        if (e.type == NSEventTypeKeyDown && !e.isARepeat) {
-            NSWindow *gw = mouse_resolve_window_main();
-            NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagOption
-                                      | NSEventModifierFlagControl | NSEventModifierFlagShift;
-            claimed = !(e.modifierFlags & mods) && (!gw || e.window == gw);
-            if (claimed && linked) {
-                fps_overlay_toggle();
-                pad_guide_update_main();
-            } else if (claimed) {
-                pad_guide_toggle_main();
-            }
-        }
-        return claimed ? nil : e;
-    }];
-}
-
-static void pad_guide_first_frame(id<CAMetalDrawable> drawable)
-{
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *opt = getenv("MACBOX_PAD_GUIDE");
-        if (!opt) return;
-        BOOL timed = !strcmp(opt, "1");
-        BOOL linked = !strcmp(opt, "hud");
-        if (!timed && !linked && strcmp(opt, "always")) return;
-        [drawable addPresentedHandler:^(__unused id<MTLDrawable> shown) {
-            dispatch_async(dispatch_get_main_queue(), ^{ pad_guide_install_main(timed, linked); });
-        }];
-    });
 }
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
@@ -3489,9 +3302,7 @@ static void fgp_note(int kind, double t, double req_hold_s)
 
 static void fgp_watch(id<CAMetalDrawable> d, int kind, double req_hold_s)
 {
-    if (!d) return;
-    pad_guide_first_frame(d);
-    if (!mfx_fg_enabled) return;
+    if (!d || !mfx_fg_enabled) return;
     [d addPresentedHandler:^(id<MTLDrawable> shown) {
         fgp_note(kind, shown.presentedTime, req_hold_s);
     }];
@@ -7966,7 +7777,7 @@ sh "$(dirname "$0")/metal-barrier-batch.sh"
 sh "$(dirname "$0")/metal-bridge-submit.sh"
 } | /usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework CoreAudio -framework AppKit -framework GameController -framework CoreHaptics -framework IOKit -framework CoreFoundation
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController -framework CoreHaptics -framework IOKit -framework CoreFoundation
 codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
 mv -f "$so_tmp" "$so"

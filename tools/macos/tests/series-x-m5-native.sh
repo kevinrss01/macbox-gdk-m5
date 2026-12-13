@@ -19,8 +19,8 @@ test "$MACBOX_HEAP_DEFER_GUARD:$MACBOX_PIPELINE_SKIP" = 0:0
 test -z "${MACBOX_GRAPHICS_BUDGET_MS+x}${MACBOX_COMPUTE_BUDGET_MS+x}"
 test "$MACBOX_METAL_LAZY_CPU_WRAPS:$MACBOX_MLOCK_XMEM:$MACBOX_SPLIT_WRAPS_MB" = 1:0:32
 test "$MACBOX_TIGHT_HEAPS:$MACBOX_TEXTURE_UNUSED_MB" = 1:96
-test "$MACBOX_AUDIO_MUTE:$MACBOX_ONE_PAD" = "$EXPECTED"
-test "$MACBOX_AUDIO_FOLLOW_DEFAULT:$MACBOX_AUDIO_DEFAULT_ONLY" = "$EXPECTED"
+test "${MACBOX_AUDIO_MUTE-unset}:${MACBOX_ONE_PAD-unset}" = "${INPUTS:-unset:unset}"
+test "${MACBOX_AUDIO_FOLLOW_DEFAULT-unset}:${MACBOX_AUDIO_DEFAULT_ONLY-unset}" = "${INPUTS:-unset:unset}"
 test "$MACBOX_PIPELINE_WORKERS:$MACBOX_METAL_COMPILER_JOBS" = "$JOBS"
 test "$#" = "$NARGS"
 test "$1 $2 $3 $4 $5 $6" = 'run --preset quality --retina --window 1280x720'
@@ -29,18 +29,18 @@ for last do :; done
 test "$last" = 'synthetic app.exe'
 STUB
 chmod +x "$fixture/macbox.sh"
-unset MACBOX_AUDIO_MUTE MACBOX_ONE_PAD MACBOX_AUDIO_FOLLOW_DEFAULT MACBOX_AUDIO_DEFAULT_ONLY
+unset INPUTS MACBOX_AUDIO_MUTE MACBOX_ONE_PAD MACBOX_AUDIO_FOLLOW_DEFAULT MACBOX_AUDIO_DEFAULT_ONLY
 export MACBOX_GRAPHICS_BUDGET_MS=12 MACBOX_COMPUTE_BUDGET_MS=12 MACBOX_PIPELINE_SKIP=1
 unset MACBOX_GAME_MODE MACBOX_PIPELINE_WORKERS MACBOX_METAL_COMPILER_JOBS
 export MACBOX_FG_AUTO=1 MACBOX_METALFX_FG=1 MACBOX_FG_AUTO_UI=zero-motion
 export EXPECT_MODE=1:0:0 NARGS=11 JOBS=8:6
-EXPECTED=1:1 sh "$fixture/tools/macos/series-x-m5-native.sh" 'synthetic app.exe'
+sh "$fixture/tools/macos/series-x-m5-native.sh" 'synthetic app.exe'
 JOBS=4:2 MACBOX_PIPELINE_WORKERS=4 MACBOX_METAL_COMPILER_JOBS=2 \
-    EXPECT_MODE=0:0:0 MACBOX_GAME_MODE=0 EXPECTED=0:0 MACBOX_AUDIO_MUTE=0 MACBOX_ONE_PAD=0 \
+    EXPECT_MODE=0:0:0 MACBOX_GAME_MODE=0 INPUTS=0:0 MACBOX_AUDIO_MUTE=0 MACBOX_ONE_PAD=0 \
     MACBOX_AUDIO_DEFAULT_ONLY=0 MACBOX_AUDIO_FOLLOW_DEFAULT=0 sh "$fixture/tools/macos/series-x-m5-native.sh" 'synthetic app.exe'
 
-EXPECT_MODE=1:1:0 EXPECTED=1:1 NARGS=12 sh "$fixture/tools/macos/series-x-m5-native.sh" --fg 'synthetic app.exe'
-EXPECTED=1:1 NARGS=13 sh "$fixture/tools/macos/series-x-m5-native.sh" --fg --no-fg 'synthetic app.exe'
+EXPECT_MODE=1:1:0 NARGS=12 sh "$fixture/tools/macos/series-x-m5-native.sh" --fg 'synthetic app.exe'
+NARGS=13 sh "$fixture/tools/macos/series-x-m5-native.sh" --fg --no-fg 'synthetic app.exe'
 
 # Check the actual two-pass preset parser too. The Series S override
 # must select its own console and wave configuration, with FG still off.

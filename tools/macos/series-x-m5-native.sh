@@ -30,9 +30,4 @@ unset MACBOX_GRAPHICS_BUDGET_MS MACBOX_COMPUTE_BUDGET_MS
 # the resolution of textures that are actually in use.
 export MACBOX_METAL_LAZY_CPU_WRAPS=1 MACBOX_MLOCK_XMEM=0 MACBOX_SPLIT_WRAPS_MB=32
 export MACBOX_TIGHT_HEAPS=1 MACBOX_TEXTURE_UNUSED_MB=96
-export MACBOX_AUDIO_MUTE="${MACBOX_AUDIO_MUTE:-1}"
-# Some clients retain a stale endpoint across Bluetooth changes.
-export MACBOX_AUDIO_FOLLOW_DEFAULT="${MACBOX_AUDIO_FOLLOW_DEFAULT:-1}"
-export MACBOX_AUDIO_DEFAULT_ONLY="${MACBOX_AUDIO_DEFAULT_ONLY:-1}"
-export MACBOX_ONE_PAD="${MACBOX_ONE_PAD:-1}"
 exec ./macbox.sh run --preset quality --retina --window 1280x720 --no-fg --no-rt-compress --no-fullscreen --fps-hud "$@"
