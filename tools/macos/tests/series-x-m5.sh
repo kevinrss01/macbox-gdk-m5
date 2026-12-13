@@ -14,14 +14,14 @@ test "$MACBOX_HEAP_DEFER_GUARD" = 0
 test "$MACBOX_METAL_INDIRECT_COMPUTE_CUT" = 1
 test "$MACBOX_GRAPHICS_BUDGET_MS" = 12
 test "$MACBOX_COMPUTE_BUDGET_MS" = 12
-test "$MACBOX_ONE_PAD" = 1
+test -z "${MACBOX_ONE_PAD+x}"
 test "$1" = run
 test "$3" = quality
 test "$6" = 1280x720
 test "$7" = --fg
 test "$9" = --fps-hud
 if [ "$#" -eq 10 ]; then
-    test "$MACBOX_AUDIO_MUTE" = 1
+    test -z "${MACBOX_AUDIO_MUTE+x}"
     test "$MACBOX_FG_AUTO_UI" = zero-motion
     test "${10}" = 'synthetic app.exe'
 else
