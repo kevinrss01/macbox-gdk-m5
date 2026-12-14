@@ -1662,6 +1662,37 @@ impl MetalHeap {
         (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
     }
 
+    /// The entry and its side tables are complete under the stripe lock.
+    /// Once the waiter is visible, a wake can set FORGOTTEN_KEY without that
+    /// lock. Never publish the normal key after handing the slot to the waker.
+    #[inline]
+    fn publish_pending(
+        &self,
+        index: u32,
+        key: u64,
+        register_and_recheck: impl FnOnce(usize) -> bool,
+    ) {
+        let slot = &self.keys[index as usize];
+        slot.store(key, Ordering::Release);
+        if register_and_recheck(self as *const Self as usize) {
+            slot.store(FORGOTTEN_KEY, Ordering::Release);
+            self.forgotten
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(index);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn publish_missing_page(&self, index: u32, key: u64, va: u64, epoch: u64) {
+        self.publish_pending(index, key, |heap| {
+            note_missed_slot(va >> 16, heap, index);
+            crate::metal::memory::wrap_epoch() != epoch
+                && crate::metal::memory::translate(va, 1).is_some()
+        });
+    }
+
     /// Zero-allocation fast path for inline `View::Constant` and non-typed
     /// `View::Placed` buffer views while holding `BUILDING.read` and the stripe lock.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1792,20 +1823,7 @@ impl MetalHeap {
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
         if missed_va != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let page = missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
-                crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(missed_va, 1).is_some()
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(key, Ordering::Release);
-            }
+            self.publish_missing_page(index, key, missed_va, epoch_before);
         } else {
             self.keys[idx_u].store(key, Ordering::Release);
         }
@@ -2058,37 +2076,17 @@ impl MetalHeap {
             // SAFETY: the stride table holds a dword per slot.
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
+        let published_key = if has_view { key } else { 0 };
         if meta.missed_va != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let page = meta.missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
-                crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(meta.missed_va, 1).is_some()
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-            }
+            self.publish_missing_page(index, published_key, meta.missed_va, epoch_before);
         } else if meta.lazy_target_mem != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let retry_now = {
-                note_lazy_target_slot(meta.lazy_target_mem, heap_addr, index);
+            self.publish_pending(index, published_key, |heap| {
+                note_lazy_target_slot(meta.lazy_target_mem, heap, index);
                 crate::metal::texture::target_made_epoch() != target_epoch_before
                     && crate::metal::texture::has_target_at(meta.lazy_target_mem)
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-            }
+            });
         } else {
-            self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+            self.keys[idx_u].store(published_key, Ordering::Release);
         }
         let drop_item = (defer_view || old_tex.is_some() || old_depth.is_some()).then_some((
             if defer_view { view } else { None },
@@ -5752,6 +5750,42 @@ mod tests {
         assert_eq!(read(3), entry(400), "slot 3 takes last batched entry");
         assert_eq!(read(4), entry(300), "slot 4 takes batched entry");
         assert!(!is_late(3) && !is_late(4), "all coalesced counts cleared on drop");
+    }
+
+    /// Force delivery immediately after a negative epoch check, before the
+    /// writer returns. This order must work even when no further wake occurs.
+    #[test]
+    fn late_wake_survives_publication_of_a_pending_descriptor() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!(
+                "SKIPPED late_wake_survives_publication_of_a_pending_descriptor: no Metal bridge"
+            );
+            return;
+        };
+        let resource = Box::new(0_u64);
+        let mem = std::ptr::from_ref(resource.as_ref()) as usize;
+        h.publish_pending(1, 41, |heap| {
+            note_missed_slot((mem as u64) >> 16, heap, 1);
+            wraps_arrived(mem as u64, 1);
+            false
+        });
+        h.publish_pending(2, 0, |heap| {
+            note_lazy_target_slot(mem, heap, 2);
+            wake_lazy_target(mem);
+            false
+        });
+        h.publish_pending(3, 43, |_| true);
+        h.publish_pending(4, 44, |_| false);
+        let pending = h.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+        for index in 1..=3 {
+            assert_eq!(
+                h.keys[index as usize].load(Ordering::Acquire),
+                FORGOTTEN_KEY
+            );
+            assert!(pending.contains(&index));
+        }
+        assert_eq!(h.keys[4].load(Ordering::Acquire), 44);
+        assert!(!pending.contains(&4));
     }
 
     /// A slot whose view missed every wrap waits on that 64 KiB page, and the
