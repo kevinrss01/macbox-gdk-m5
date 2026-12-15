@@ -435,6 +435,524 @@ fn archive_phase(phase: &str) {
     }
 }
 
+#[cfg(macbox_dxc_metal)]
+const MTL4_ARC_PHASE: &str = "MACBOX_TEST_MTL4_ARC_PHASE";
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mtl4_compiler_and_serializer_archive_roundtrip_all_pipeline_kinds() {
+    const NAME: &str = "mtl4_compiler_and_serializer_archive_roundtrip_all_pipeline_kinds";
+    if let Ok(phase) = std::env::var(MTL4_ARC_PHASE) {
+        mtl4_arc_phase(&phase);
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING, false) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-mtl4-arc-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["write", "read-only-hit"] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(MTL4_ARC_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", if phase == "read-only-hit" { "0" } else { "1" })
+            .env("MACBOX_METAL_MTL4_COMPILER", "1")
+            .env("MACBOX_METAL_REQ_TPG", "1")
+            .env("MACBOX_METAL_FWD_PROGRESS", "weak")
+            .env("MACBOX_METAL_CONTENTION_RELIEF", "none")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[cfg(macbox_dxc_metal)]
+fn mtl4_arc_phase(phase: &str) {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let m = metal().expect("the child has the bridge");
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vs = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let ms = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
+    let ps = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let rect_vs = with_root_signature(DRAW_RECT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let rect_gs = gdk_shader::emit::rectangle_gs(&rect_vs).expect("rectangle_gs");
+
+    let mut targets_1x = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets_1x.colors[0] = format::mtl::RGBA8_UNORM;
+    targets_1x.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+
+    let targets_depth_only = RenderTargets { samples: 1, topology: 3, depth: format::mtl::DEPTH32_FLOAT, ..Default::default() };
+
+    let mut targets_2x = targets_1x;
+    targets_2x.samples = 2;
+
+    let compile_base = || {
+        let p_cs = m.compute_pipeline(BINDING, false).expect("compute");
+        let p_vs_ps = m.render_pipeline(crate::metal::Program::Vertex(&vs), Some(&ps), &targets_1x, &[]).expect("vs+ps");
+        let p_depth = m.render_pipeline(crate::metal::Program::Vertex(&vs), None, &targets_depth_only, &[]).expect("depth-only");
+        let p_ms = m.render_pipeline(crate::metal::Program::Mesh(&ms), Some(&ps), &targets_1x, &[]).expect("mesh");
+        let p_gs = m
+            .render_pipeline(crate::metal::Program::Geometry { vertex: &rect_vs, geometry: &rect_gs }, Some(&ps), &targets_1x, &[])
+            .expect("geom");
+        [p_cs.handle, p_vs_ps.handle, p_depth.handle, p_ms.handle, p_gs.handle]
+    };
+
+    let before = m.archive_stats(false);
+    match phase {
+        "write" => {
+            assert_eq!(before.shards_loaded, 0, "{before:?}");
+            let base = compile_base();
+            let mid = m.archive_stats(true);
+            assert!(mid.shards_written >= 4, "expected >= 4 shards across all pipeline kinds: {mid:?}");
+            assert_eq!((mid.add_failures, mid.save_failures, mid.rename_failures), (0, 0, 0), "{mid:?}");
+
+            let p_msaa = m.render_pipeline(crate::metal::Program::Vertex(&vs), Some(&ps), &targets_2x, &[]).expect("vs+ps 2x");
+            let after = m.archive_stats(true);
+            assert!(after.shards_written > mid.shards_written, "2x MSAA variant did not write a new shard: {after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in base {
+                m.release(h);
+            }
+            m.release(p_msaa.handle);
+        }
+        "read-only-hit" => {
+            assert!(before.shards_loaded >= 5, "expected >= 5 loaded shards: {before:?}");
+            let base = compile_base();
+            let p_msaa = m.render_pipeline(crate::metal::Program::Vertex(&vs), Some(&ps), &targets_2x, &[]).expect("vs+ps 2x");
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 6, "expected 6 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected archive miss on reload: {after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in base {
+                m.release(h);
+            }
+            m.release(p_msaa.handle);
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
+const MTL4_CONC_PHASE: &str = "MACBOX_TEST_MTL4_CONC_PHASE";
+
+#[test]
+fn mtl4_compiler_concurrent_compile_and_flush_no_deadlock() {
+    const NAME: &str = "mtl4_compiler_concurrent_compile_and_flush_no_deadlock";
+    if let Ok(phase) = std::env::var(MTL4_CONC_PHASE) {
+        mtl4_conc_phase(&phase);
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-mtl4-conc-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["write", "read-only-hit"] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(MTL4_CONC_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", if phase == "read-only-hit" { "0" } else { "1" })
+            .env("MACBOX_METAL_MTL4_COMPILER", "1")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[cfg(macbox_dxc_metal)]
+const MTL4_MIGRATE_PHASE: &str = "MACBOX_TEST_MTL4_MIGRATE_PHASE";
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mtl4_cold_cache_preserves_warm_metal3_and_reuses_ir_on_migration() {
+    const NAME: &str = "mtl4_cold_cache_preserves_warm_metal3_and_reuses_ir_on_migration";
+    if let Ok(phase) = std::env::var(MTL4_MIGRATE_PHASE) {
+        mtl4_migrate_phase(&phase);
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING, false) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-mtl4-migrate-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["seed-m3", "auto-preserve-m3", "migrate-m4", "auto-use-m4"] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(MTL4_MIGRATE_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_TEST_UNSET_MTL4", "1")
+            .env_remove("MACBOX_TEST_FORCE_MTL3")
+            .env_remove("MACBOX_TEST_FORCE_MTL4")
+            .env_remove("MACBOX_TEST_DISABLE_MSC");
+        match phase {
+            "seed-m3" => {
+                cmd.env("MACBOX_TEST_FORCE_MTL3", "1")
+                    .env("MACBOX_METAL_ARCHIVE_WRITE", "1");
+            }
+            "auto-preserve-m3" => {
+                cmd.env("MACBOX_METAL_ARCHIVE_WRITE", "0");
+            }
+            "migrate-m4" => {
+                cmd.env("MACBOX_TEST_FORCE_MTL4", "1")
+                    .env("MACBOX_TEST_DISABLE_MSC", "1")
+                    .env("MACBOX_METAL_ARCHIVE_WRITE", "1");
+            }
+            "auto-use-m4" => {
+                cmd.env("MACBOX_METAL_ARCHIVE_WRITE", "0");
+            }
+            _ => unreachable!(),
+        }
+        let out = cmd.output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+        if phase == "migrate-m4" {
+            // Remove the old Metal 3 folder before `auto-use-m4` to prove both that
+            // `auto-use-m4` selects the warmed Metal 4 archive AND that the hard-linked
+            // `.ir` files inside `metal-cache-m4-*/ir/` remain intact after M3 pruning.
+            for entry in std::fs::read_dir(&root).unwrap().filter_map(Result::ok) {
+                if entry.file_name().to_string_lossy().starts_with("metal-cache-v2-") {
+                    std::fs::remove_dir_all(entry.path()).unwrap();
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[cfg(macbox_dxc_metal)]
+fn mtl4_migrate_phase(phase: &str) {
+    let m = metal().expect("the child has the bridge");
+    let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
+    let run_work = || {
+        draw_triangle("mtl4 migrate", false, None, format::mtl::RGBA8_UNORM);
+        let p = m.compute_pipeline(BINDING, false).expect("compute pipeline");
+        m.release(p.handle);
+    };
+    let find_dir = |prefix: &str| {
+        std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)))
+    };
+    let count_ir = |dir: &std::path::Path| {
+        std::fs::read_dir(dir.join("ir"))
+            .map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "ir")).count())
+            .unwrap_or(0)
+    };
+    let before = m.archive_stats(false);
+    match phase {
+        "seed-m3" => {
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 2, "expected M3 shards written: {after:?}");
+            let m3 = find_dir("metal-cache-v2-").expect("M3 cache folder");
+            assert!(count_ir(&m3) >= 3, "expected >= 3 .ir files in {m3:?}");
+            assert!(find_dir("metal-cache-m4-").is_none(), "unexpected M4 folder during seed-m3");
+        }
+        "auto-preserve-m3" => {
+            assert!(before.shards_loaded >= 2, "expected M3 shards loaded: {before:?}");
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 2, "expected M3 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected miss on preserved M3 cache: {after:?}");
+            assert!(find_dir("metal-cache-m4-").is_none(), "should not create M4 folder while preserving M3");
+        }
+        "migrate-m4" => {
+            // MACBOX_MSC_LIB is invalid in this phase, so succeeding proves 100% IR reuse from M3 fallback.
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 2, "expected M4 shards written: {after:?}");
+            let m4 = find_dir("metal-cache-m4-").expect("M4 cache folder");
+            assert!(count_ir(&m4) >= 3, "expected promoted .ir files in {m4:?}");
+        }
+        "auto-use-m4" => {
+            assert!(before.shards_loaded >= 2, "expected M4 shards loaded: {before:?}");
+            run_work();
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 2, "expected M4 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected miss on warmed M4 cache: {after:?}");
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
+fn mtl4_conc_phase(phase: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let m = metal().expect("the child has the bridge");
+    let make_src = |i: u32| {
+        format!(
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void main_cs(device uint *out [[buffer(0)]], uint id [[thread_position_in_grid]]) {{ out[id] = id * {a}u + {b}u; }}\n",
+            a = i + 3,
+            b = i * 17 + 1,
+        )
+    };
+    let before = m.archive_stats(false);
+    match phase {
+        "write" => {
+            let done = AtomicBool::new(false);
+            let handles = std::thread::scope(|s| {
+                let flusher = s.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        let _ = m.archive_stats(true);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                let workers: Vec<_> = (0..4u32)
+                    .map(|w| {
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(8);
+                            for k in 0..8u32 {
+                                let idx = w * 8 + k;
+                                let p = m.compute_pipeline_msl(&make_src(idx), [1, 1, 1]).expect("concurrent msl compile");
+                                out.push(p.handle);
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(32);
+                for w in workers {
+                    all.extend(w.join().unwrap());
+                }
+                done.store(true, Ordering::Release);
+                flusher.join().unwrap();
+                all
+            });
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 1, "expected at least one shard written: {after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in handles {
+                m.release(h);
+            }
+        }
+        "read-only-hit" => {
+            assert!(before.shards_loaded >= 1, "expected loaded shard(s): {before:?}");
+            let mut handles = Vec::with_capacity(32);
+            for idx in 0..32u32 {
+                let p = m.compute_pipeline_msl(&make_src(idx), [1, 1, 1]).expect("reload msl compile");
+                handles.push(p.handle);
+            }
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 32, "expected 32 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected archive miss: {after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in handles {
+                m.release(h);
+            }
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
+const MTL4_CMD_PHASE: &str = "MACBOX_TEST_MTL4_CMD_PHASE";
+
+#[test]
+fn mtl4_cmd_unified_compute_blit_render_and_drain() {
+    const NAME: &str = "mtl4_cmd_unified_compute_blit_render_and_drain";
+    if let Ok(phase) = std::env::var(MTL4_CMD_PHASE) {
+        assert_eq!(phase, "run");
+        let m = metal().expect("the child has the bridge");
+        let errors_before = m.errors();
+
+        let mem = Memory::new(256 << 10);
+        let w = m.wrap(mem.at, mem.len).expect("wrap");
+
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main_cs(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], uint id [[thread_position_in_grid]]) {
+    dst[id] = src[id] ^ 0x5a5a5a5au;
+}
+"#;
+        let pipe = m.compute_pipeline_msl(msl, [1, 1, 1]).expect("msl compute");
+
+        let tex_a = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RGBA8_UNORM, width: 16, height: 16, usage: 1 | 2, storage: 0, ..Default::default() })
+            .expect("tex_a");
+        let tex_b = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RGBA8_UNORM, width: 16, height: 16, usage: 1 | 2, storage: 0, ..Default::default() })
+            .expect("tex_b");
+
+        let mut s = Stream::default();
+        // Unified ce4 blit coalescing + hazard: fill -> barrier -> copy -> drain(false)
+        s.fill(w.handle, 0x0_0000, 0x1000, 0x33);
+        s.fill(w.handle, 0x1_0000, 0x1000, 0x77);
+        s.barrier();
+        s.copy((w.handle, 0x0_0000), (w.handle, 0x2_0000), 0x100);
+        s.drain(false);
+        // Compute dispatch reading copied data and writing XOR'd words into a separate buffer
+        let dst_mem = Memory::new(64 << 10);
+        let dst_w = m.wrap(dst_mem.at, dst_mem.len).expect("wrap dst");
+        s.dispatch(pipe.handle, pipe.threads, (w.handle, dst_w.handle), &[], [64, 1, 1]);
+        s.drain(true);
+        // Upload -> copy_texture -> download round-trip
+        s.upload(w.handle, 0x1_0000, 64, 64 * 16, tex_a.handle, 0, 0, [0; 3], [16, 16, 1]);
+        s.barrier();
+        s.copy_texture((tex_a.handle, 0, 0), [0; 3], [16, 16, 1], (tex_b.handle, 0, 0), [0; 3]);
+        s.barrier();
+        s.download(tex_b.handle, 0, 0, [0; 3], [16, 16, 1], w.handle, 0x3_0000, 64, 64 * 16);
+        // Clear UAV buffer mode 0
+        s.clear_uav(0, w.handle, 0x3_8000, 16 | (1u64 << 32), 0, [0x11223344, 0, 0, 0]);
+
+        let serial = m.submit(&mut s).expect("mtl4 submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "mtl4 submit timed out");
+        assert_eq!(m.errors(), errors_before, "mtl4 submit produced GPU errors");
+
+        let b = mem.bytes();
+        assert!(b[0x2_0000..0x2_0100].iter().all(|&x| x == 0x33), "copy mismatch");
+        assert!(dst_mem.words()[..64].iter().all(|&x| x == (0x3333_3333u32 ^ 0x5a5a_5a5au32)), "dispatch mismatch");
+        assert!(b[0x3_0000..0x3_0400].iter().all(|&x| x == 0x77), "texture upload/copy/download mismatch");
+        assert!(mem.words()[0x3_8000 / 4..0x3_8000 / 4 + 16].iter().all(|&x| x == 0x1122_3344), "clear_uav mismatch");
+
+        for h in [w.handle, dst_w.handle, pipe.handle, tex_a.handle, tex_b.handle] {
+            m.release(h);
+        }
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(MTL4_CMD_PHASE, "run")
+        .env("MACBOX_METAL4_CMD", "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "mtl4 cmd test failed:\n{text}");
+}
+
+#[cfg(macbox_dxc_metal)]
+const MTL4_UPSCALER_PHASE: &str = "MACBOX_TEST_MTL4_UPSCALER_PHASE";
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mtl4_cmd_inline_temporal_upscaler_and_indirect_draws() {
+    const NAME: &str = "mtl4_cmd_inline_temporal_upscaler_and_indirect_draws";
+    if let Ok(phase) = std::env::var(MTL4_UPSCALER_PHASE) {
+        assert_eq!(phase, "run");
+        let m = metal().expect("the child has the bridge");
+        let errors_before = m.errors();
+
+        // 1) Inline MTL4FXTemporalScaler (64x64 -> 128x128 packing RGB9E5)
+        let (in_w, in_h, out_w, out_h) = (64u32, 64u32, 128u32, 128u32);
+        let color = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RGBA16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0, ..Default::default() })
+            .expect("color");
+        let depth = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::R32_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0, ..Default::default() })
+            .expect("depth");
+        let motion = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RG16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0, ..Default::default() })
+            .expect("motion");
+        let dst = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::R32_UINT, width: u64::from(out_w), height: u64::from(out_h), usage: 1 | 2 | 16, storage: 0, ..Default::default() })
+            .expect("dst");
+        let mut color_px = vec![0u16; (in_w * in_h * 4) as usize];
+        for px in color_px.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x3c00, 0x3800, 0x3400, 0x3c00]);
+        }
+        let mut depth_px = vec![0.5f32; (in_w * in_h) as usize];
+        let mut motion_px = vec![0u16; (in_w * in_h * 2) as usize];
+        m.texture_region(color.handle, true, (in_w, in_h), color_px.as_mut_ptr().cast(), (in_w * 8) as usize);
+        m.texture_region(depth.handle, true, (in_w, in_h), depth_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+        m.texture_region(motion.handle, true, (in_w, in_h), motion_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+        let mut s = Stream::default();
+        for (frame, jitter) in [(0usize, [0.0f32, 0.0]), (1, [0.25, -0.1667])] {
+            let flags = (0x01u64 | 0x08 | 0x20) | (u64::from(frame == 0) << 16);
+            s.temporal_upscale(
+                color.handle, depth.handle, motion.handle, 0, 0, dst.handle,
+                [in_w, in_h], [out_w, out_h], [in_w, in_h], jitter, [1.0, 1.0], 1.0, 0.0, [0.1, 1000.0, 60.0, 1.0 / 30.0], flags,
+            );
+        }
+        let serial = m.submit(&mut s).expect("submit temporal");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "temporal timed out");
+        let mut packed = vec![0u32; (out_w * out_h) as usize];
+        m.texture_region(dst.handle, false, (out_w, out_h), packed.as_mut_ptr().cast(), (out_w * 4) as usize);
+        let w_px = packed[(64 * out_w + 64) as usize];
+        let scale = f32::exp2(((w_px >> 27) as i32 - 24) as f32);
+        let center = [(w_px & 0x1ff) as f32 * scale, ((w_px >> 9) & 0x1ff) as f32 * scale, ((w_px >> 18) & 0x1ff) as f32 * scale];
+        let want = [1.0f32, 0.5, 0.25];
+        for c in 0..3 {
+            assert!((center[c] - want[c]).abs() < 0.08, "center={center:?} want={want:?}");
+        }
+        for h in [color.handle, depth.handle, motion.handle, dst.handle] {
+            m.release(h);
+        }
+
+        // 2) Vertex + mesh render passes (including RGB10A2 packed target) + converter compute binding
+        draw_triangle(NAME, false, None, format::mtl::RGB10A2_UNORM);
+        draw_triangle(NAME, true, None, format::mtl::RGBA8_UNORM);
+        run_binding(m, BINDING, NAME);
+        assert_eq!(m.errors(), errors_before, "mtl4 upscaler/draw produced GPU errors");
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING, false) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(MTL4_UPSCALER_PHASE, "run")
+        .env("MACBOX_METAL4_CMD", "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "mtl4 upscaler test failed:\n{text}");
+    if text.contains("Metal 4 native command encoding active") {
+        assert!(text.contains("backend=metal4-inline"), "expected inline Metal4FX temporal scaler:\n{text}");
+    }
+}
+
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
 #[cfg(macbox_dxc_metal)]
 #[repr(C)]
@@ -1544,6 +2062,81 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     }
     drop(heap);
     m.release(pipeline.handle);
+}
+
+/// A shader that follows an address into a physical section nothing of ours
+/// looked up reads what the title wrote there, not the zeros Metal gives for
+/// memory outside the residency set.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_lazy_section_is_read_through_the_page_table() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_lazy_section_is_read_through_the_page_table";
+    let Some(m) = bridge(name) else { return };
+    if !crate::watch::wine_darwin() {
+        println!("SKIPPED {name}: requires macOS Wine");
+        return;
+    }
+    let layout = RootLayout {
+        params: vec![
+            Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All },
+            Param { kind: ParamKind::Srv, register: 0, space: 2, visibility: Visibility::All },
+        ],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(true),
+    };
+    let container = with_root_signature(PAGES, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    const PAGE: usize = 64 << 10;
+    // The view's two pages come from two sections; a spare page around them.
+    let view = Memory::new(4 * PAGE);
+    let base = view.at as usize + PAGE;
+    let sections = [(); 2].map(|()| crate::alias::MetalPhysicalHeap::new(PAGE).expect("MetalPhysicalHeap"));
+    for (k, section) in sections.iter().enumerate() {
+        // SAFETY: our committed view, the section outlives it.
+        assert!(unsafe { section.alias_view(base + k * PAGE, 0, PAGE) }, "alias_view page {k}");
+        let (handle, offset, gpu) = section.slice(0);
+        memory::wrap_slice(base + k * PAGE, PAGE, handle, offset, gpu);
+    }
+    for (k, w) in view.words()[PAGE / 4..3 * PAGE / 4].iter_mut().enumerate() {
+        *w = 1000 + k as u32;
+    }
+    let written = Memory::new(PAGE);
+    memory::wrap(written.at as usize, written.len);
+    pages::name_buffer(written.at as u64, written.len as u64);
+    let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
+    let (table, _) = heap.memory().expect("the twin's page table");
+    // The address a draw uses is in the first page only.
+    pages::name_holding(base as u64, 4);
+    let from = (base + PAGE) as u64;
+    let to = written.at as u64;
+    let mut arguments = Vec::new();
+    for v in [from as u32, (from >> 32) as u32, to as u32, (to >> 32) as u32] {
+        arguments.extend(v.to_le_bytes());
+    }
+    arguments.extend(table.to_le_bytes());
+    let mut s = Stream::default();
+    s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    let got: Vec<u32> = written.words()[..64].to_vec();
+
+    memory::unwrap(base, 2 * PAGE);
+    memory::unwrap(written.at as usize, 0);
+    pages::buffer_released(written.at as u64, written.len as u64);
+    drop(heap);
+    m.release(pipeline.handle);
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    // The shader writes each dword it read plus one.
+    let want: Vec<u32> = (0..64).map(|i| 1000 + (PAGE / 4) as u32 + i + 1).collect();
+    assert_eq!(got, want, "the second section read through the table");
 }
 
 #[cfg(macbox_dxc_metal)]
@@ -4357,6 +4950,7 @@ fn direct_msl_matches_dxil_converter_bit_for_bit() {
         host_wave32: true,
         narrow_waves: true,
         f16_host: true,
+        direct_msl: true,
         ..Default::default()
     };
     let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
@@ -5311,7 +5905,22 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
 #[test]
 fn idle_detile_scratch_is_released_on_the_next_upload() {
     use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
-    let Some(m) = bridge("idle_detile_scratch_is_released_on_the_next_upload") else { return };
+    const NAME: &str = "idle_detile_scratch_is_released_on_the_next_upload";
+    const CHILD: &str = "MACBOX_TEST_IDLE_DETILE_CHILD";
+    // The device counter includes every test's resources. Start with an empty
+    // ring so older slots cannot satisfy the drop or displace our large upload.
+    if std::env::var_os(CHILD).is_none() {
+        let Some(_) = bridge(NAME) else { return };
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed") && !log.contains("SKIPPED"), "{log}");
+        return;
+    }
+    let m = bridge(NAME).expect("Metal bridge required");
     let upload = |side: u32| {
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d,
@@ -5361,9 +5970,8 @@ fn idle_detile_scratch_is_released_on_the_next_upload() {
     let small = upload(128);
     let large = upload(4096);
     run(&[&small.3, &large.3]);
-    m.release(large.2.handle);
-    m.release(large.1.handle);
-    drop(large.0);
+    // Keep both source and destination alive across both samples. A delayed
+    // release of either one could otherwise account for the entire drop.
     let before = m.current_allocated_bytes();
     std::thread::sleep(Duration::from_millis(2200));
     run(&[&small.3]);
@@ -5374,6 +5982,8 @@ fn idle_detile_scratch_is_released_on_the_next_upload() {
         before >> 20,
         after >> 20
     );
+    m.release(large.2.handle);
+    m.release(large.1.handle);
     m.release(small.2.handle);
     m.release(small.1.handle);
 }
@@ -6493,4 +7103,163 @@ fn the_memory_budget_leaves_out_memory_wrapped_without_a_copy() {
     m.release(own.handle);
     m.release(wrap.handle);
     drop(section);
+}
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_state() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-vs.dxil"));
+    const PS_WRITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-write.dxil"));
+    const PS_READ_UAV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-read-uav.dxil"));
+    const PS_READ_SRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pass-split-read-srv.dxil"));
+    const SIZE: u32 = 128;
+    const FRAMES: u32 = 4;
+    const R32_UINT: u64 = 53;
+    const HEAP_IDX: u32 = 1;
+
+    let name = "in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_state";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param {
+            kind: ParamKind::Constants { dwords: 4 },
+            register: 0,
+            space: 0,
+            visibility: Visibility::Pixel,
+        }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = |code| with_root_signature(code, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = super::format::mtl::RGBA8_UNORM;
+    targets.blend[0] = super::blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let make_pipe = |ps: &[u8]| match m.render_pipeline(Program::Vertex(&vertex), Some(ps), &targets, &[]) {
+        Ok(p) => Some(p),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => None,
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let (Some(writer), Some(reader_uav), Some(reader_srv)) = (
+        make_pipe(&pixel(PS_WRITE)),
+        make_pipe(&pixel(PS_READ_UAV)),
+        make_pipe(&pixel(PS_READ_SRV)),
+    ) else {
+        println!("SKIPPED {name}: no shader converter");
+        return;
+    };
+    let scratch = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: R32_UINT,
+            width: SIZE.into(),
+            height: SIZE.into(),
+            usage: 1 | 2,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("scratch texture");
+    let target = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: super::format::mtl::RGBA8_UNORM,
+            width: SIZE.into(),
+            height: SIZE.into(),
+            usage: 1 | 4,
+            storage: 0,
+            ..Default::default()
+        })
+        .expect("target texture");
+    let (heap, samplers) = (Memory::new(1 << 16), Memory::new(1 << 16));
+    let (wh, ws) = (m.wrap(heap.at, heap.len).unwrap(), m.wrap(samplers.at, samplers.len).unwrap());
+    // SAFETY: heap is 64 KiB, well above 3 entries of 24 bytes.
+    unsafe {
+        let views = heap.at.cast::<Entry>();
+        views.add(HEAP_IDX as usize).write(Entry { gpu: 0, view: scratch.resource_id, metadata: 0 });
+        views.add(HEAP_IDX as usize + 1).write(Entry { gpu: 0, view: scratch.resource_id, metadata: 0 });
+    }
+    let errors0 = m.errors();
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    for mode in 0..3u32 {
+        for frame in 1..=FRAMES {
+            let args: Vec<u8> = [HEAP_IDX, frame + mode * 100, SIZE, SIZE]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mut s = Stream::default();
+            let att = |load: u8| stream::Attachment { texture: target.handle, load, ..Default::default() };
+            s.pass(&[(att(1), [0.0, 0.0, 0.0, 1.0])], None, None, (SIZE, SIZE), 1, 1);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, SIZE, SIZE]]);
+            s.render_pipeline(writer.handle, 0);
+            s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &args);
+            s.draw(3, 0, 3, 1, 0);
+
+            match mode {
+                // 0: In-pass UAV barrier; do NOT re-emit K_ARGS/viewports/raster to verify
+                //    state restoration across the bridge's pass split, and scissor half the
+                //    target to verify Load preserves half 1's blue pixels on the right half.
+                0 => {
+                    s.barrier_resources(
+                        Stream::BARRIER_NO_INDIRECT_BIT | Stream::BARRIER_SCOPE_TEX_ONLY_BIT,
+                        &[scratch.handle],
+                    );
+                    s.scissors(&[[0, 0, SIZE / 2, SIZE]]);
+                    s.render_pipeline(reader_uav.handle, 0);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+                // 1: In-pass UAV -> PIXEL_SHADER_RESOURCE transition (FRAG_ONLY), without
+                //    re-emitting K_ARGS or viewports/scissors.
+                1 => {
+                    s.barrier_resources(
+                        Stream::BARRIER_NO_INDIRECT_BIT
+                            | Stream::BARRIER_SCOPE_TEX_ONLY_BIT
+                            | Stream::BARRIER_RENDER_FRAG_ONLY_BIT,
+                        &[scratch.handle],
+                    );
+                    s.render_pipeline(reader_srv.handle, 0);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+                // 2: Two same-target passes separated by a global barrier (must not merge).
+                _ => {
+                    s.end_pass();
+                    s.barrier();
+                    s.pass(&[(att(0), [0.0, 0.0, 0.0, 1.0])], None, None, (SIZE, SIZE), 1, 1);
+                    s.raster(0, 0, 0, [0.0; 3], 0);
+                    s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+                    s.scissors(&[[0, 0, SIZE, SIZE]]);
+                    s.render_pipeline(reader_uav.handle, 0);
+                    s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &args);
+                    s.draw(3, 0, 3, 1, 0);
+                }
+            }
+            s.end_pass();
+
+            let ser = m.submit(&mut s).unwrap_or_else(|bad| panic!("mode={mode} stopped at word {bad}"));
+            assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU timeout in mode={mode}");
+            m.texture_region(target.handle, false, (SIZE, SIZE), pixels.as_mut_ptr(), (SIZE * 4) as usize);
+            let mut wrong = 0usize;
+            for y in 0..SIZE as usize {
+                for x in 0..SIZE as usize {
+                    let off = (y * SIZE as usize + x) * 4;
+                    let px = &pixels[off..off + 4];
+                    let expect = if mode == 0 && x >= (SIZE / 2) as usize {
+                        [0u8, 0, 255, 255]
+                    } else {
+                        [0u8, 255, 0, 255]
+                    };
+                    if px != expect {
+                        wrong += 1;
+                    }
+                }
+            }
+            assert_eq!(wrong, 0, "mode={mode} frame={frame}: {wrong} wrong pixels");
+        }
+    }
+    assert_eq!(m.errors(), errors0, "GPU command buffer reported an error");
+    for h in [wh.handle, ws.handle, scratch.handle, target.handle, writer.handle, reader_uav.handle, reader_srv.handle] {
+        m.release(h);
+    }
 }

@@ -38,11 +38,47 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ./macbox.sh --preset low-ram /path/to/your/title/executable.exe
 ./macbox.sh --preset balanced --no-fg --data-dir /path/to/data /path/to/your/title/executable.exe
 
+# Optional: run with native ARM64 Wine 12 + ARM64EC (zero Rosetta; see section below)
+./macbox.sh --arm64 /path/to/your/title/executable.exe
+
 # Full flag reference
 ./macbox.sh --help
 ```
 
 *(You can still invoke `tools/macos/run.sh` directly with `MACBOX_*` environment variables if you prefer.)*
+
+### Launcher (optional)
+
+`setup.sh` finishes by building the optional native **MacBox Launcher**; if that step is skipped or fails, build it later with `sh tools/macos/build-launcher.sh` and open it with `open "target/MacBox Launcher.app"`. The launcher is a graphical front end for the same `macbox.sh` presets and advanced options, with Mac specs, live memory/CPU/GPU usage and session logs.
+
+For scripts, `open -g -n "target/MacBox Launcher.app" --args --headless` opens the launcher behind other apps without taking focus or showing a Dock icon. Reopen it normally to bring the same window forward.
+
+MacBox includes no games. Point the launcher at a folder containing your own user-supplied title files; those files stay outside this repository, as do the launcher's settings, history and logs.
+
+### Optional: Native ARM64 Wine 12 + ARM64EC (FEX or Apple CrossArchitecture — Zero Rosetta)
+
+On **macOS 27+**, MacBox can also run `gdk-run.exe` natively as an **ARM64EC** binary inside upstream **ARM64 Wine 12** using either **FEX (`hadron-plus-perf`)** or Apple's **`CrossArchitecture.framework` (`libcrossarchitecture.dll`)** for x86-64 title code — removing Rosetta 2 completely. Using `CrossArchitecture.framework` instead of FEX requires **Apple Game Porting Toolkit 4.0 beta 4+** (see `docs/macos-arm64.md` for staging and Wine registry setup).
+
+High-level setup (see **[`docs/macos-arm64.md`](docs/macos-arm64.md)** for full step-by-step instructions, signing profile setup, and troubleshooting):
+
+```bash
+# 1. Install standalone Apple Metal Shader Converter (arm64/universal -> /usr/local/lib/libmetalirconverter.dylib)
+#    and extract llvm-mingw (ucrt-macos-universal) into target/llvm-mingw.
+
+# 2. Build signed ARM64 Wine 12 + FEX (patches in tools/macos/patches-wine12/ also unlock CrossArchitecture.framework):
+WINE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" \
+WINE_BUNDLE_ID="com.example.macbox.wine" \
+WINE_PROVISIONING_PROFILE="$HOME/.config/macbox-macos/wine-arm64.provisionprofile" \
+  tools/macos/build-wine-arm64.sh
+
+# 3. Build the ARM64 Metal bridge and fetch the cached ARM64EC SDK:
+MACBOX_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh \
+  target/metal target/llvm-mingw/bin/arm64ec-w64-mingw32-clang
+tools/macos/fetch-arm64ec-sdk.sh
+
+# 4. Launch with native ARM64 Wine 12 + ARM64EC:
+./macbox.sh --arm64 /path/to/your/title/executable.exe
+```
 
 > **Tip — Local SSD & pre-warming:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree) and on a **local SSD** rather than a network share (streaming titles rely heavily on random DirectStorage IOPS). To avoid first-run shader compile stutters, you can pre-warm pipelines into your local cache beforehand:
 > ```bash
@@ -75,7 +111,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | `MACBOX_METAL_RETINA` | `0`, `1` | `0` | `1` renders the present layer at 2× Retina scale (e.g. `2560x1440` for a `1280x720` window); **`0`** keeps 1× scale for lower presentation/memory cost. |
 | `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | Opt-in. **`1`** omits speculative `ShaderWrite` usage on pure render targets for lossless render-target compression. It has caused broken rendering (#120), so leave it at `0` unless you are testing it. |
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
-| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
+| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers). Set `MACBOX_FIDELITYFX_SPATIAL=0` to disable the native replacement. |
 | `MACBOX_METALFX_FG` | `0`, `1` | `0` | Optional MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). Can double displayed FPS, but consumes extra GPU time and adds input latency — if your GPU is already at 95–100%, `0` often feels smoother. |
 | `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / GPU / RAM / SYS HUD pill in the top-left corner (`0` hides it). |
 | `MACBOX_FPS_HUD_CORNER` | `tl`, `tr`, `bl`, `br` | `tl` | Places the FPS overlay in the selected corner. |
@@ -117,6 +153,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 |---|---|---|---|
 | `MACBOX_LOG` | `error`, `warn`, `info`, `debug` | `warn` | Rust tracing log verbosity. |
 | `MACBOX_METAL_STATS` | `0`, `1`, `2`, `3` | `0` | `1`: prints per-frame Metal command/barrier/CPU/memory breakdowns every 5 s. **`2`**: also enables Apple Silicon hardware GPU pass timestamps (`gpu_ms/frame` and `gpu_hot/frame`). **`3`**: strict per-shader compute attribution (`Top 24` compute + `Top 8` render + `enc_cpu_split`). |
+| `MACBOX_QUEUE_OBSERVER` | `0`, `1` | `0` | Opt-in Metal queue snapshots to stderr after 4, 8, and 12 unchanged frame samples once frame 300 is reached. Samples are one second apart; pauses can trigger snapshots and unavailable values are reported as such. |
 | `MACBOX_KEYS` | `'sec:Key:hold,...'` | unset | Scripted keypresses for automated pre-warming / testing (e.g. `MACBOX_KEYS='30:Enter:0.6'`). |
 
 ### Recommended Presets
@@ -224,10 +261,12 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `MACBOX_GPU` | `metal`, `d3d12` | `metal` | Select native Metal backend (`metal`) or D3DMetal (`d3d12`). |
+| `MACBOX_WINE_ARM64` | `0`, `1` | `0` | Use native ARM64 Wine 12 (`target/wine-arm64`) with FEX or Apple `CrossArchitecture.framework` instead of Rosetta CrossOver Wine (`./macbox.sh --arm64`; see `docs/macos-arm64.md`). |
+| `MACBOX_ARM64EC` | `0`, `1` | auto (`1` on ARM64 when SDK present) | Build and run `gdk-run.exe` as a native `arm64ec-pc-windows-msvc` binary under ARM64 Wine (`0` / `--no-arm64ec` forces x86-64 `gdk-run.exe`). |
 | `MACBOX_WINDOW_MAX` | `WxH` | preset | Cap window dimensions (e.g. `1280x720`, `1920x1080`). |
 | `MACBOX_METAL_RETINA` | `0`, `1` | preset | `1` uses 2× Retina backing scale; `0` uses 1× scale. |
 | `MACBOX_METAL_STRETCH` | `0`, `1` | `0` | `1` stretches presentation to fill window instead of aspect-preserving letterboxing. |
-| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Native MetalFX upscaler replacement for console FSR/FidelityFX. |
+| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear` | `temporal` | Native MetalFX upscaler replacement for console FSR/FidelityFX (`MACBOX_FIDELITYFX_SPATIAL=0` disables the replacement). |
 | `MACBOX_METALFX_FG` | `0`, `1` | preset | MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). |
 | `MACBOX_FG_PACE_RATIO` | `0.20`..`0.55` | `0.48` | Target pacing ratio between interpolated and real frames under MetalFX FG. |
 | `MACBOX_FG_MAX_HOLD_MS` | `4.0`..`100.0` | `45.0` | Maximum target on-glass hold duration (ms) for paced frames under MetalFX FG so slow base frames stay symmetrically paced (~50/50) instead of 1:3 jitter. |
@@ -236,7 +275,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_FG_PACE_SOURCE` | `gpu`, `present` | `gpu` | Base frame time for FG pacing: the GPU completion cadence of title frames, or `present` for the older present-interval estimate (includes the hold itself). |
 | `MACBOX_FG_ENQUEUE_BLOCK` | `0`, `1` | `0` | `1` makes the submit thread wait for the FG present worker; by default a stale queued frame is replaced and counted as `fg_skipped`. |
 | `MACBOX_FG_AUTO_BIAS` | `0`, `1` | `1` | Closed-loop on-glass FG pacing bias compensating macOS fullscreen Direct-to-Display `afterMinimumDuration` shortfall (~16.7 ms on 120 Hz ProMotion) while leaving windowed mode untouched. |
-| `MACBOX_FG_AUTO` | `0`, `1` | `0` | With `MACBOX_METALFX_FG=1`: frame generation for titles that resolve their own TAA and never dispatch the FidelityFX temporal upscaler; depth and motion vectors are taken from the title's own render passes (velocity target found by render-target shape). See `docs/macos.md` for the details and logs. |
+| `MACBOX_FG_AUTO` | `0`, `1` | `0` | With `MACBOX_METALFX_FG=1`: frame generation for titles that resolve their own TAA and never dispatch the FidelityFX temporal upscaler; depth and motion vectors are taken from the title's own render passes (velocity target found by render-target shape). `./macbox.sh --fg-auto` sets it and turns `MACBOX_METALFX_FG` on. See `docs/macos.md` for the details and logs. |
 | `MACBOX_FG_AUTO_MV` | `px`, `uv`, `ndc` (`,-` negates) | calibrated | Motion-vector units of the velocity target `MACBOX_FG_AUTO` found; unset, the bridge calibrates them on the first frames with camera motion. |
 | `MACBOX_FG_AUTO_DEPTH_REV` | `0`, `1` | `1` | Depth direction for `MACBOX_FG_AUTO` when the depth target's clear was not seen. |
 | `MACBOX_FG_AUTO_UI` | `mask`, `zero-motion`, `off` | `mask` | UI drawn into the presented image under `MACBOX_FG_AUTO`: `mask` interpolates pre-UI copies and keeps the real frame's UI; tuned by `MACBOX_FG_AUTO_UI_PRE`, `_EPS`, `_DILATE`, `_HOLD`, `_ZM`, `_BARS` (see `docs/macos.md`). |
@@ -286,6 +325,13 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
 | `MACBOX_METAL_FAST_IR` | `nobounds`, `nan`, `0`, `1`, `2`, `3` | `nobounds` | `libmetalirconverter` optimization mode (`nobounds` drops per-load bounds checks while keeping NaN-to-zero; `nan` adds bounds checks). |
+| `MACBOX_METAL_MTL4_COMPILER` | `0`, `1` | `1` (macOS 26+) | Use Metal 4 `MTL4Compiler` and `MTL4PipelineDataSetSerializer`/`MTL4Archive` for pipeline compilation and sharded disk caching (`0` forces Metal 3 `MTLBinaryArchive`). When unset, existing warm Metal 3 caches are preserved until migrated via `MACBOX_METAL_MTL4_COMPILER=1` or `prewarm.sh`. |
+| `MACBOX_METAL_MTL4_FLUSH_BATCH` | `1`..`4096` | `32` | New Metal 4 pipelines per serializer slot before scheduling an async shard flush. |
+| `MACBOX_METAL_REQ_TPG` | `0`, `1` | `1` | Set `requiredThreadsPerThreadgroup` on compute and mesh pipeline descriptors (macOS 26+). |
+| `MACBOX_METAL_FWD_PROGRESS` | `0`, `weak`, `strong` | `0` | Compute pipeline `forwardProgressUsage` hint (macOS 27+). |
+| `MACBOX_METAL_CONTENTION_RELIEF` | `0`, `none`, `weak`, `strong` | `0` | Compute pipeline `contentionRelief` hint (macOS 27+). |
+| `MACBOX_METAL4_CMD` | `0`, `1` | `0` | Opt-in native Metal 4 command encoding (`MTL4CommandQueue`, unified compute+blit encoder, `MTL4ArgumentTable`, and inline `MTL4FXTemporalScaler`/`MTL4FXSpatialScaler`) on macOS 26+. |
+| `MACBOX_MTL4_SYNC_MODE` | `fence`, `queue`, `both` | `fence` | Cross-encoder synchronization mode for `MACBOX_METAL4_CMD=1`. |
 
 ### Shader Translation & Wave64 Lowering
 | Variable | Values | Default | Description |
@@ -312,6 +358,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_MOUSE_SENS` | float | `1.0` | Mouse look sensitivity multiplier. |
 | `MACBOX_MOUSE_DEADZONE` | float | `0.16` | Right-stick deadzone compensation for mouse look. |
 | `MACBOX_STEER_RAMP` | `0`, `1` | `1` | Smooth analog steering ramp on `A`/`D` for driving. |
+| `MACBOX_ONE_PAD` | `0`, `1` | `0` | One always-present pad fed by the keyboard, the mouse and every controller, so keyboard and controller work at the same time (`./macbox.sh --one-pad`); two controllers are then one player. See `docs/macos.md`. |
 | `MACBOX_INPUT_LATCH` / `MACBOX_INPUT_REFOCUS` | `0`, `1` | `1` | Latch fast key taps between polls and clear held keys on window refocus. |
 
 ### Profiling & Debugging

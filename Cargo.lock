@@ -340,6 +340,7 @@ dependencies = [
  "gdk-shader",
  "memchr",
  "mimalloc",
+ "same-file",
  "tracing",
  "walkdir",
 ]
@@ -998,6 +999,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "gdk-core",
  "tempfile",
  "walkdir",
 ]

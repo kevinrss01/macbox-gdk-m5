@@ -139,12 +139,9 @@ pub fn discover_plugin_dlls(root: &Path, title_id: u32) -> Result<Vec<PathBuf>, 
         if lower != upper {
             let lower_dir = root.join("titles").join(&lower).join("plugins");
             if lower_dir != upper_dir && lower_dir.is_dir() {
-                // Avoid double-loading on case-insensitive filesystems.
-                let same = std::fs::canonicalize(&upper_dir)
-                    .ok()
-                    .zip(std::fs::canonicalize(&lower_dir).ok())
-                    .is_some_and(|(a, b)| a == b);
-                if !same {
+                // Wine can preserve the caller's spelling in both canonical paths
+                // even when the directories refer to the same filesystem object.
+                if !same_file::is_same_file(&upper_dir, &lower_dir).unwrap_or(false) {
                     collect_dlls_in(&lower_dir, &mut raw);
                 }
             }
@@ -273,6 +270,8 @@ pub struct LoadedPlugins {
     #[cfg(windows)]
     entries: Vec<LoadedPlugin>,
     #[cfg(windows)]
+    observer: Option<gdk_gpu::queue::PresentObserver>,
+    #[cfg(windows)]
     _api_keepalive: Option<Box<ApiKeepalive>>,
 }
 
@@ -297,6 +296,8 @@ impl LoadedPlugins {
             #[cfg(windows)]
             entries: Vec::new(),
             #[cfg(windows)]
+            observer: None,
+            #[cfg(windows)]
             _api_keepalive: None,
         }
     }
@@ -310,6 +311,8 @@ impl LoadedPlugins {
             unsafe extern "system" {
                 fn FreeLibrary(module: *mut c_void) -> i32;
             }
+            // Stop callbacks and wait for an in-flight call before shutdown or FreeLibrary.
+            drop(self.observer.take());
             for entry in self.entries.drain(..).rev() {
                 if let Some(shutdown_fn) = entry.shutdown {
                     tracing::debug!(plugin = %entry.path.display(), "calling macbox_plugin_shutdown");
@@ -404,6 +407,7 @@ pub fn load_and_init(
     }
 
     let mut entries = Vec::with_capacity(dlls.len());
+    let mut callbacks = Vec::new();
     for dll in dlls {
         let wide: Vec<u16> = dll
             .as_os_str()
@@ -435,6 +439,14 @@ pub fn load_and_init(
                 unsafe { std::mem::transmute(init_ptr) };
             // SAFETY: `keepalive.api` remains pinned in `LoadedPlugins` for the plugin's lifetime.
             unsafe { init_fn(&keepalive.api as *const MacboxPluginApi) };
+            // SAFETY: resolve the optional export only for initialized, live modules.
+            let ptr = unsafe { GetProcAddress(module, c"macbox_plugin_present".as_ptr()) };
+            if !ptr.is_null() {
+                // SAFETY: the documented export takes the title frame number by value.
+                callbacks.push(unsafe {
+                    std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64)>(ptr)
+                });
+            }
         }
         println!(
             "plugin         loaded {} ({})",
@@ -448,8 +460,23 @@ pub fn load_and_init(
         });
     }
 
+    let observer = if callbacks.is_empty() {
+        None
+    } else {
+        let token = gdk_gpu::queue::observe_presents(move |frame| {
+            for callback in &callbacks {
+                // SAFETY: shutdown drops the observer before unloading any module.
+                unsafe { callback(frame) };
+            }
+        });
+        if token.is_none() {
+            tracing::warn!("present observer already in use, plugin callbacks unavailable");
+        }
+        token
+    };
     LoadedPlugins {
         entries,
+        observer,
         _api_keepalive: Some(keepalive),
     }
 }
@@ -527,6 +554,29 @@ mod tests {
         assert_eq!(names, vec!["a_global.DLL", "b_global.dll", "c_title.dll", "z_title.dll"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lowercase_plugin_directory_is_visited_once_and_distinct_directories_are_kept() {
+        let root = unique_temp_dir("case");
+        let lower = root.join("titles/1234abcd/plugins");
+        let upper = root.join("titles/1234ABCD/plugins");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::write(lower.join("lower.dll"), b"").unwrap();
+        let discover = || {
+            discover_plugin_dlls(&root, 0x1234_ABCD)
+                .unwrap()
+                .into_iter()
+                .map(|path| path.file_name().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(discover(), ["lower.dll"]);
+        if !upper.exists() {
+            std::fs::create_dir_all(&upper).unwrap();
+            std::fs::write(upper.join("upper.dll"), b"").unwrap();
+            assert_eq!(discover(), ["upper.dll", "lower.dll"]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

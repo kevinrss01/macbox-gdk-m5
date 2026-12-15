@@ -58,7 +58,7 @@ pub(crate) use mac::take_uav_size_queries;
 #[cfg(test)]
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
-pub(crate) use uav_order::take_halves_order;
+pub(crate) use uav_order::{set_halves_order, take_halves_order};
 #[cfg(test)]
 use barriers::split_wave_barriers;
 use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
@@ -2433,7 +2433,7 @@ impl<'a> Lower<'a> {
             mesh::renumber_rows(&mut self.s.inputs, keep);
             mesh::renumber_rows(&mut self.s.outputs, keep);
         }
-        let (dxil, msl) = self.s.finish_with_msl();
+        let (dxil, msl) = self.s.finish_with_msl(self.x.mac.direct_msl);
         lowered.dxil = dxil;
         lowered.msl = msl;
         Ok(lowered)

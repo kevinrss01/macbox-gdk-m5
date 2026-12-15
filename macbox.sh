@@ -29,6 +29,9 @@ Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags 
 Console & Backend:
   --console <series-s|series-x>   Emulated console profile (default: series-x, or preset)
   --gpu <metal|d3d12>             GPU backend (default: metal)
+  --arm64 | --no-arm64            Use native ARM64 Wine 12 + ARM64EC instead of Rosetta CrossOver Wine
+                                  (MACBOX_WINE_ARM64; see docs/macos-arm64.md)
+  --arm64ec | --no-arm64ec        Toggle native ARM64EC gdk-run.exe under ARM64 Wine (MACBOX_ARM64EC)
   --no-execute                    Pass to gdk-run without --execute
 
 Display & Upscaling:
@@ -42,6 +45,10 @@ Display & Upscaling:
                                   the title's FidelityFX temporal upscaler (depth and motion
                                   vectors); some titles use it only with --console series-s or
                                   another upscaler setting. The HUD shows FG only when it works
+  --fg-auto                       Frame generation for titles that do their own anti-aliasing and
+                                  never run that upscaler (MACBOX_FG_AUTO=1, see docs/macos.md).
+                                  Turns --fg on, also over a preset's FG off; --no-fg or
+                                  MACBOX_METALFX_FG=0 keeps FG off and drops --fg-auto
   --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
 
 Memory & Textures:
@@ -76,6 +83,9 @@ Input (Keyboard & Mouse):
   --mouse-sens <float>            Mouse look sensitivity multiplier (default: 1.0)
   --mouse-deadzone <float>        Right-stick deadzone compensation (default: 0.16)
   --no-steer-ramp                 Disable smooth analog steering ramp on A/D
+  --one-pad                       The title sees one pad, always there, fed by the keyboard, the
+                                  mouse and every controller, so they work at the same time
+                                  (MACBOX_ONE_PAD=1); two controllers are then one player
 
 Logging & Debugging:
   --stats <0|1|2|3>               Metal telemetry level (0=off, 2=GPU/CPU breakdown, 3=per-shader)
@@ -162,10 +172,14 @@ EXECUTE=1
 DRY_RUN=0
 
 ENV_GPU=""
+ENV_WINE_ARM64=""
+ENV_ARM64EC=""
 ENV_WINDOW=""
 ENV_FULLSCREEN=""
 ENV_RETINA=""
 ENV_FG=""
+FG_FLAG=""
+ENV_FG_AUTO=""
 ENV_HUD=""
 ENV_MAX_TEX_DIM=""
 ENV_SPILL_SHADERS=""
@@ -203,6 +217,7 @@ ENV_KEYMAP=""
 ENV_MOUSE_SENS=""
 ENV_MOUSE_DEADZONE=""
 ENV_STEER_RAMP=""
+ENV_ONE_PAD=""
 ENV_PREWARM=""
 ENV_MUTE=""
 
@@ -371,6 +386,14 @@ while [ $# -gt 0 ]; do
             require_val "$@"; ENV_GPU="$2"; shift 2 ;;
         --gpu=*)
             ENV_GPU="${1#*=}"; shift ;;
+        --arm64)
+            ENV_WINE_ARM64="1"; shift ;;
+        --no-arm64)
+            ENV_WINE_ARM64="0"; shift ;;
+        --arm64ec)
+            ENV_ARM64EC="1"; shift ;;
+        --no-arm64ec)
+            ENV_ARM64EC="0"; shift ;;
         --execute)
             EXECUTE=1; shift ;;
         --no-execute)
@@ -388,9 +411,11 @@ while [ $# -gt 0 ]; do
         --no-retina)
             ENV_RETINA="0"; shift ;;
         --fg)
-            ENV_FG="1"; shift ;;
+            ENV_FG="1"; FG_FLAG=1; shift ;;
         --no-fg)
-            ENV_FG="0"; shift ;;
+            ENV_FG="0"; FG_FLAG=1; shift ;;
+        --fg-auto)
+            ENV_FG_AUTO="1"; shift ;;
         --fps-hud)
             ENV_HUD="1"; shift ;;
         --no-fps-hud)
@@ -485,6 +510,8 @@ while [ $# -gt 0 ]; do
             ENV_STEER_RAMP="0"; shift ;;
         --steer-ramp)
             ENV_STEER_RAMP="1"; shift ;;
+        --one-pad)
+            ENV_ONE_PAD="1"; shift ;;
         --diagnostics)
             ENV_DIAGNOSTICS="1"; shift ;;
         --prewarm)
@@ -504,6 +531,18 @@ while [ $# -gt 0 ]; do
             break ;;
     esac
 done
+
+# MACBOX_FG_AUTO does nothing without frame generation: --fg-auto turns it on
+# over a preset's default, but --fg/--no-fg and MACBOX_METALFX_FG win.
+if [ -n "$ENV_FG_AUTO" ]; then
+    [ -n "$FG_FLAG" ] || preset_val ENV_FG MACBOX_METALFX_FG "1"
+    case "$ENV_FG" in
+        0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff])
+            if [ -n "$FG_FLAG" ]; then _fg_off="--no-fg"; else _fg_off="MACBOX_METALFX_FG=$ENV_FG"; fi
+            echo "macbox: --fg-auto ignored: frame generation is off ($_fg_off)" >&2
+            ENV_FG_AUTO="" ;;
+    esac
+fi
 
 LAST_TITLE_FILE="$HOME/.config/macbox-gdk/last-title.txt"
 if [ -z "$TARGET_EXE" ]; then
@@ -550,10 +589,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 export_if_set MACBOX_GPU "$ENV_GPU"
+export_if_set MACBOX_WINE_ARM64 "$ENV_WINE_ARM64"
+export_if_set MACBOX_ARM64EC "$ENV_ARM64EC"
 export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
 export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
+export_if_set MACBOX_FG_AUTO "$ENV_FG_AUTO"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
 # The Metal bridge reads MACBOX_METAL_FPS_OVERLAY first, then MACBOX_FPS_HUD; ` (left of 1) or fn+F7 toggles it in game.
 export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
@@ -593,6 +635,7 @@ export_if_set MACBOX_KEYMAP "$ENV_KEYMAP"
 export_if_set MACBOX_MOUSE_SENS "$ENV_MOUSE_SENS"
 export_if_set MACBOX_MOUSE_DEADZONE "$ENV_MOUSE_DEADZONE"
 export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
+export_if_set MACBOX_ONE_PAD "$ENV_ONE_PAD"
 export_if_set MACBOX_PREWARM_ALL "$ENV_PREWARM"
 export_if_set MACBOX_MUTE "$ENV_MUTE"
 if [ -n "$ENV_PREWARM" ] && [ "$DRY_RUN" -eq 0 ]; then
