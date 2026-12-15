@@ -1476,7 +1476,9 @@ impl PreparedUploads {
         if self.zc_textures.is_empty() {
             return true;
         }
-        self.staging.iter().all(|s| super::memory::pins_valid(&s._pins, self.unmap_epoch))
+        // All workers share the earliest capture epoch. Check the removal ring
+        // once for the whole drain without merging pins or changing ownership.
+        super::memory::pins_valid(self.staging.iter().flat_map(|s| &s._pins), self.unmap_epoch)
     }
 
     /// Drops zero-copy `DetileUpload` commands and their pins (keeping all

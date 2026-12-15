@@ -569,31 +569,44 @@ pub(crate) fn segment_valid(pins: &Pins, unmap_epoch: u64, grow_epoch: u64) -> b
 /// Callers must hold `BUILDING.read()` so no concurrent `unwrap` /
 /// `evict_cold_spans` can remove a pinned wrap between this check and
 /// `queue::enqueue_submit`.
-pub(crate) fn pins_valid(pins: &[Pins], unmap_epoch: u64) -> bool {
-    if pins.is_empty() {
-        return true;
-    }
-    if unmap_epoch == 0 {
-        return false;
-    }
+pub(crate) fn pins_valid<'a>(pins: impl Iterator<Item = &'a Pins> + Clone, unmap_epoch: u64) -> bool {
     let cur = UNMAP_EPOCH.load(Ordering::Acquire);
-    if cur == unmap_epoch {
+    if cur == unmap_epoch && unmap_epoch != 0 {
         return true;
     }
-    if cur.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+    if pins.clone().next().is_none() {
+        return true;
+    }
+    if unmap_epoch == 0 || cur.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
         return false;
     }
     let ring = REMOVED_RING.read().unwrap_or_else(|e| e.into_inner());
-    if ring.epoch.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+    texture_pins_clear(&ring, unmap_epoch, pins)
+}
+
+fn texture_pins_clear<'a>(ring: &RemovedRing, unmap_epoch: u64, mut pins: impl Iterator<Item = &'a Pins> + Clone) -> bool {
+    let count = ring.epoch.saturating_sub(unmap_epoch);
+    if count > REMOVED_RING_LEN as u64 {
         return false;
     }
+    // A streaming burst can have thousands of pin sets. Index only the
+    // bounded removal window, once, instead of probing every set per removal.
+    // Keep small checks allocation-free and reject missing slots on both paths.
+    const MIN_INDEX: usize = 8;
+    let mut removed = (count >= MIN_INDEX as u64 && pins.clone().nth(MIN_INDEX - 1).is_some())
+        .then(|| std::collections::HashSet::with_capacity(count as usize));
     for e in (unmap_epoch + 1)..=ring.epoch {
         let (ep, wid) = ring.entries[(e as usize) & (REMOVED_RING_LEN - 1)];
-        if ep != e || pins.iter().any(|p| p.wrap_ids.contains(&wid)) {
+        if ep != e {
+            return false;
+        }
+        if let Some(ids) = &mut removed {
+            ids.insert(wid);
+        } else if pins.clone().any(|p| p.wrap_ids.contains(&wid)) {
             return false;
         }
     }
-    true
+    removed.is_none_or(|ids| pins.all(|p| p.wrap_ids.is_disjoint(&ids)))
 }
 
 /// Where `va` is: its wrap's handle, its offset in that buffer (`offset`), its
@@ -3907,6 +3920,40 @@ pub(crate) fn debug_stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_pins_cover_all_workers_and_wrapped_removals() {
+        let base = REMOVED_RING_LEN as u64 - 3;
+        let mut ring = RemovedRing { epoch: base, entries: [(0, 0); REMOVED_RING_LEN] };
+        let mut pins: Vec<_> = (0..17).map(|_| Pins::default()).collect();
+        for (i, p) in pins.iter_mut().enumerate() {
+            p.wrap_ids.extend([50_000, 60_000 + i as u64]);
+        }
+        assert!(pins_valid(pins[..0].iter(), 0));
+        assert!(!pins_valid(pins.iter(), 0));
+        for n in [1, 7, 8, 29, REMOVED_RING_LEN] {
+            ring.epoch = base + n as u64;
+            for e in base + 1..=ring.epoch {
+                ring.entries[e as usize % REMOVED_RING_LEN] = (e, e % 13);
+            }
+            for len in [1, 7, 8, pins.len()] {
+                let workers = [&pins[..1], &pins[1..1], &pins[1..len]];
+                let valid = |r: &RemovedRing| texture_pins_clear(r, base, workers.iter().copied().flatten());
+                assert!(valid(&ring));
+                for e in [base + 1, base + 1 + n as u64 / 2, ring.epoch] {
+                    let slot = e as usize % REMOVED_RING_LEN;
+                    let old = ring.entries[slot];
+                    ring.entries[slot] = (e, 60_000 + len as u64 - 1);
+                    assert!(!valid(&ring), "removed last worker's wrap");
+                    ring.entries[slot] = (e - 1, old.1);
+                    assert!(!valid(&ring), "stale ring slot");
+                    ring.entries[slot] = old;
+                }
+            }
+        }
+        ring.epoch += 1;
+        assert!(!texture_pins_clear(&ring, base, pins.iter()));
+    }
 
     struct ColdFixture {
         out: Mutex<Option<std::collections::HashMap<Handle, usize>>>,
