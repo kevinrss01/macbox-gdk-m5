@@ -183,7 +183,13 @@ pub(crate) struct MetalTexture {
     /// Set once removed from `TEXTURES` (evicted, forgotten, or replaced by a
     /// remade texture) so cached descriptor entries never hand out stale handles.
     evicted: AtomicBool,
+    /// Same cache key, different texture. Distinct from releasing its memory.
+    pub(crate) replaced: AtomicBool,
 }
+
+// Resolution may hold a descriptor stripe. Let the next heap sync visit
+// pinned slots instead of acquiring another stripe inside texture_of.
+pub(crate) static REPLACEMENT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct RefreshState {
@@ -2658,6 +2664,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
             })
             .ok();
         old.evicted.store(true, Ordering::Release);
+        old.replaced.store(true, Ordering::Release);
+        REPLACEMENT_EPOCH.fetch_add(1, Ordering::Release);
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
         if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
             tracing::warn!(
@@ -2952,6 +2960,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
         evicted: AtomicBool::new(false),
+        replaced: AtomicBool::new(false),
     })
 }
 
@@ -3928,6 +3937,7 @@ impl MetalTexture {
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
                         evicted: AtomicBool::new(false),
+                        replaced: AtomicBool::new(false),
                     }));
                 }
                 if reused < planes.len() {
@@ -5969,6 +5979,128 @@ mod tests {
         let unaligned_rel = [(0usize, 13usize, 13 + page)];
         assert_eq!(hash_sub_and_pages(&buf, &unaligned_rel, &mut out), hash_bytes(&buf));
         assert_eq!(out, [(0, hash_bytes(&buf[13..13 + page]))]);
+    }
+
+    // Two byte-identical Texture2D SRVs. Keep the resource alive through heap teardown.
+    fn srv_pair(format: u32, flags: u32, view_format: u32) -> (crate::resource::Held, [[u32; 8]; 2]) {
+        let res = crate::resource::test_texture_flags(64, 64, format, 1, flags);
+        let held = crate::resource::hold(res).expect("live texture");
+        crate::object::release_ref(res);
+        let srv = [view_format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        let mut records = [[0u32; 8]; 2];
+        for record in &mut records {
+            crate::descriptor::create_srv(std::ptr::null(), held.get(), &srv, record.as_mut_ptr() as u64);
+        }
+        assert_eq!(records[0], records[1]);
+        (held, records)
+    }
+
+    #[test]
+    fn unchanged_depth_srv_recovers_after_target_eviction() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED unchanged_depth_srv_recovers_after_target_eviction: no Metal bridge");
+            return;
+        }
+        let (res, mut records) = srv_pair(53, DEPTH_FLAG, 56); // R16_TYPELESS as R16_UNORM
+        let start = records.as_ptr() as u64;
+        let heap = crate::descriptor::metal::MetalHeap::new(false, 2).expect("view heap");
+        heap.sync_ranges(&[(0, 2)], start, 32);
+        if lazy_targets_enabled() {
+            assert!(existing(res.get()).is_none());
+        }
+        let first = texture(res.get()).expect("first target");
+        heap.sync_forgotten(start, 32);
+        for i in 0..2 {
+            assert_eq!(heap.inspect_slot_entry(i).1, first.resource_id, "initial wake");
+            assert!(heap.depth_at(i).is_some_and(|(t, uav)| !uav && Arc::ptr_eq(&t, &first)));
+        }
+
+        // Isolate the eviction callback without sweeping unrelated test textures.
+        // forget_at preserves pinned targets, so detach these two slots first.
+        crate::descriptor::metal::evict_textures(std::slice::from_ref(&first));
+        forget_at(first.memory as u64);
+        assert!(first.is_evicted());
+        let next = texture(res.get()).expect("recreated target");
+        assert_ne!(first.resource_id, next.resource_id);
+        heap.mirror(1, start + 32); // control: explicitly name only the second slot
+        heap.sync_forgotten(start, 32); // clean tracked page, no descriptor rewrite
+        for i in [1, 0] {
+            assert_eq!(heap.inspect_slot_entry(i).1, next.resource_id, "depth SRV {i}");
+            assert!(heap.depth_at(i).is_some_and(|(t, uav)| !uav && Arc::ptr_eq(&t, &next)));
+        }
+
+        // This time the descriptor retry runs before recreation. A slot
+        // cleared in the meantime must stay clear even after the writer arrives.
+        crate::descriptor::metal::evict_textures(std::slice::from_ref(&next));
+        forget_at(next.memory as u64);
+        records[1].fill(0);
+        let start = records.as_ptr() as u64;
+        heap.mirror(1, start + 32);
+        heap.sync_forgotten(start, 32);
+        if lazy_targets_enabled() {
+            assert!(existing(res.get()).is_none(), "SRV retry must remain lazy");
+        }
+        let last = texture(res.get()).expect("writer returns");
+        heap.sync_forgotten(start, 32);
+        assert_eq!(heap.inspect_slot_entry(0).1, last.resource_id);
+        assert!(heap.depth_at(1).is_none());
+        assert_ne!(heap.inspect_slot_entry(1).1, last.resource_id);
+    }
+
+    #[test]
+    fn unchanged_srv_sees_a_writer_recreated_in_the_same_retry() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED unchanged_srv_sees_a_writer_recreated_in_the_same_retry: no Metal bridge");
+            return;
+        }
+        let (res, mut records) = srv_pair(42, UNORDERED, 42);
+        let null = std::ptr::null();
+        let uav = [42, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(null, res.get(), null, &uav, records[1].as_mut_ptr() as u64);
+        let start = records.as_ptr() as u64;
+        let heap = crate::descriptor::metal::MetalHeap::new(false, 2).expect("view heap");
+        let first = texture(res.get()).expect("first target");
+        heap.sync_ranges(&[(0, 2)], start, 32);
+        for i in 0..2 {
+            assert_eq!(heap.inspect_slot_entry(i).1, first.resource_id);
+        }
+        crate::descriptor::metal::evict_textures(std::slice::from_ref(&first));
+        forget_at(first.memory as u64);
+        // The SRV is visited before the UAV makes the target in this same sync.
+        heap.sync_forgotten(start, 32);
+        let next = existing(res.get()).expect("UAV rematerialized the target");
+        assert_ne!(next.resource_id, first.resource_id);
+        assert_eq!(heap.inspect_slot_entry(1).1, next.resource_id);
+        assert_eq!(heap.inspect_slot_entry(0).1, next.resource_id);
+    }
+
+    #[test]
+    fn unchanged_srv_follows_a_same_key_usage_upgrade() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED unchanged_srv_follows_a_same_key_usage_upgrade: no Metal bridge");
+            return;
+        }
+        let (reader, records) = srv_pair(42, 0, 42); // R32_UINT, no write usage required
+        let start = records.as_ptr() as u64;
+        let heap = crate::descriptor::metal::MetalHeap::new(false, 2).expect("view heap");
+        let (mem, mut writer) = crate::resource::texture_memory(reader.get()).unwrap();
+        writer.flags = UNORDERED;
+        writer.format = 67; // RGB9E5 uses R32_UINT backing without ShaderAtomic
+        let first = texture_of(mem as usize, &writer, 0).expect("non-atomic target");
+        heap.mirror(0, start);
+        assert_eq!(heap.inspect_slot_entry(0).1, first.resource_id);
+
+        writer.format = 42; // the new UAV requires ShaderAtomic on the same memory
+        let next = texture_of(mem as usize, &writer, 0).expect("atomic target");
+        assert!(first.is_evicted());
+        assert_ne!(first.resource_id, next.resource_id);
+        // The descriptor page was never dirtied. Only the control is freshly bound.
+        heap.mirror(1, start + 32);
+        assert_eq!(heap.inspect_slot_entry(1).1, next.resource_id, "fresh SRV");
+        heap.sync_forgotten(start, 32);
+        assert_eq!(heap.inspect_slot_entry(0).1, next.resource_id, "unchanged SRV");
+        heap.sync_ranges(&[(0, 2)], start, 32);
+        assert_eq!(heap.inspect_slot_entry(0).1, next.resource_id, "unchanged range");
     }
 
     #[test]

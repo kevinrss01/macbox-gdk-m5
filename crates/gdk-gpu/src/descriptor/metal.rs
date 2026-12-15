@@ -629,6 +629,7 @@ pub(crate) struct MetalHeap {
     /// wraps arrive, and the wrap epoch when we last checked them.
     forgotten: Mutex<Vec<u32>>,
     forgotten_epoch: AtomicU64,
+    replacement_epoch: AtomicU64,
     /// A view heap's page table, view addresses and shared read-only view marks.
     memory: Option<(Arc<Table>, Ours, Arc<Ours>)>,
     /// A view heap's view-stride table.
@@ -737,6 +738,7 @@ impl MetalHeap {
             scanned: AtomicU64::new(u64::MAX),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
+            replacement_epoch: AtomicU64::new(crate::metal::texture::REPLACEMENT_EPOCH.load(Ordering::Acquire)),
             memory: None,
             strides: None,
             depth_slots: RwLock::new(HashMap::default()),
@@ -1018,9 +1020,45 @@ impl MetalHeap {
         }
     }
 
-    /// Re-mirrors any slots forgotten by [`forget_uses`] once new wraps have
-    /// arrived since the last check.
+    /// Call while holding the slot's stripe, after publishing its stand-in.
+    fn retry_texture(&self, index: u32) {
+        self.keys[index as usize].store(FORGOTTEN_KEY, Ordering::Release);
+        let mut pending = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(index);
+        self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+    }
+
+    /// The title can keep the same descriptor bytes through a usage upgrade or
+    /// mip promotion. Revisit only pinned textures, once per batch of remakes.
+    fn retry_replaced(&self) {
+        let epoch = crate::metal::texture::REPLACEMENT_EPOCH.load(Ordering::Acquire);
+        if self.replacement_epoch.load(Ordering::Acquire) == epoch {
+            return;
+        }
+        for stripe in self.slot_locks.iter() {
+            let pins = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            for (&index, t) in pins.iter() {
+                if t.replaced.load(Ordering::Acquire) {
+                    self.retry_texture(index);
+                }
+            }
+        }
+        self.replacement_epoch.store(epoch, Ordering::Release);
+    }
+
+    /// Re-mirror slots after a wrap wake or texture backing change.
     pub(crate) fn sync_forgotten(&self, start: u64, step: u64) {
+        self.retry_replaced();
+        self.drain_forgotten(start, step);
+        // A later UAV in the same batch can allocate the target of an
+        // earlier lazy SRV. Consume that wake before the draw, at most
+        // once more even when other writers keep invalidating slots.
+        if self.forgotten_epoch.load(Ordering::Acquire) == u64::MAX {
+            self.drain_forgotten(start, step);
+        }
+    }
+
+    fn drain_forgotten(&self, start: u64, step: u64) {
         let epoch = crate::metal::memory::wrap_epoch();
         if self.forgotten_epoch.load(Ordering::Acquire) == epoch {
             return;
@@ -4757,10 +4795,13 @@ pub(crate) fn evict_textures(targets: &[Arc<crate::metal::texture::MetalTexture>
                     }
                     crate::metal::texture::remove_slot(&old);
                     h.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
-                    h.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                     let null_view = h.slot_nulls[idx_u].load(Ordering::Relaxed);
                     let view = if null_view != 0 { null_view } else { default_stand };
-                    h.set(idx, Entry { view, ..Entry::default() }, false, None, None);
+                    h.set(idx, Entry { view, ..Entry::default() }, false, Some(&old), None);
+                    // A clean page may never be scanned again. Re-resolve the
+                    // descriptor once, including the usual lazy SRV wait if
+                    // there is no replacement yet.
+                    h.retry_texture(idx);
                     dropped.push(old);
                 }
             }
