@@ -599,6 +599,35 @@ static inline int m4_tex_record(uint32_t *up_seen_n, uintptr_t base, uint16_t lv
     return 1;
 }
 
+// A pass inside a previously scanned region already has its clamps scheduled.
+// Only reuse the count scan. Rectangle expansion must still run for each pass.
+static u64 m4_render_clamp_count(const u64 *w, u64 words, u64 first, u64 k,
+                                 const u64 *clamped_at, u64 *scan_end)
+{
+    if (first <= *scan_end) return 0;
+    u64 jobs = 0, i = first;
+    while (i < words) {
+        u64 h = w[i], len = (h >> 16) & 0xffff, kind = h & 0xffff;
+        if (!len || len > words - i) break;
+        if (kind == K_INDIRECT && len == 17) {
+            if (w[i + 1] == 2) break;
+            if (!clamped_at[k] && w[i + 5] && w[i + 2]) jobs++;
+            k++;
+        } else if (kind == K_PASS || kind == K_END_PASS || kind == K_RENDER_PIPELINE
+                   || kind == K_RASTER || kind == K_VIEWPORTS || kind == K_SCISSORS
+                   || kind == K_BLEND_COLOR || kind == K_STENCIL_REF || kind == K_ARGS
+                   || kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_VERTEX_BUFFERS
+                   || kind == K_DRAW_GEOMETRY || kind == K_DRAW_MESH
+                   || kind == K_EXPAND_RECTS_INDIRECT
+                   || (kind == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
+            // These commands leave indirect arguments alone.
+        } else break;
+        i += len;
+    }
+    *scan_end = i;
+    return jobs;
+}
+
 static NTSTATUS submit_mtl4(struct submit_args *a)
 {
     a->drains = 0;
@@ -1788,36 +1817,17 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 }
                 M4_END_R4;
                 if (clamped_at && scratch) {
-                    u64 n_jobs = 0;
-                    u64 scan_i = at + len;
-                    for (u64 k = indirect_seen; scan_i < a->words;) {
-                        u64 h = w[scan_i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
-                        if (l == 0) break;
-                        if (sk == K_INDIRECT && l == 17) {
-                            if (w[scan_i + 1] == 2) break;
-                            if (!clamped_at[k] && w[scan_i + 5] && w[scan_i + 2]) n_jobs++;
-                            k++;
-                        } else if (sk == K_PASS || sk == K_END_PASS || sk == K_RENDER_PIPELINE
-                                   || sk == K_RASTER || sk == K_VIEWPORTS || sk == K_SCISSORS
-                                   || sk == K_BLEND_COLOR || sk == K_STENCIL_REF || sk == K_ARGS
-                                   || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_VERTEX_BUFFERS
-                                   || sk == K_DRAW_GEOMETRY || sk == K_DRAW_MESH
-                                   || sk == K_EXPAND_RECTS_INDIRECT
-                                   || (sk == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
-                        } else break;
-                        scan_i += l;
-                    }
-                    if (scan_i > render_scan_end) render_scan_end = scan_i;
+                    u64 n_jobs = m4_render_clamp_count(w, a->words, at + len, indirect_seen,
+                                                       clamped_at, &render_scan_end);
                     if (n_jobs > 0) {
                         u64 jobs_off = scratch_used;
                         scratch_used += n_jobs * sizeof(struct clamp_job);
                         struct clamp_job *jobs = (struct clamp_job *)((uint8_t *)scratch.contents + jobs_off);
                         u64 ji = 0;
-                        for (u64 i = at + len, k = indirect_seen; i < a->words && ji < n_jobs;) {
+                        for (u64 i = at + len, k = indirect_seen; i < render_scan_end && ji < n_jobs;) {
                             u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
-                            if (l == 0) break;
+                            // The count scan validated this range and stopped before dispatches.
                             if (sk == K_INDIRECT && l == 17) {
-                                if (w[i + 1] == 2) break;
                                 const u64 *c = w + i + 1;
                                 if (!clamped_at[k] && c[4] && c[1]) {
                                     u64 rec_bytes = clamp_record_bytes(c[0]);
@@ -1837,14 +1847,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                     clamped_at[k] = out_off;
                                 }
                                 k++;
-                            } else if (sk == K_PASS || sk == K_END_PASS || sk == K_RENDER_PIPELINE
-                                       || sk == K_RASTER || sk == K_VIEWPORTS || sk == K_SCISSORS
-                                       || sk == K_BLEND_COLOR || sk == K_STENCIL_REF || sk == K_ARGS
-                                       || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_VERTEX_BUFFERS
-                                       || sk == K_DRAW_GEOMETRY || sk == K_DRAW_MESH
-                                       || sk == K_EXPAND_RECTS_INDIRECT
-                                       || (sk == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
-                            } else break;
+                            }
                             i += l;
                         }
                         M4_PREP_DISPATCH;
