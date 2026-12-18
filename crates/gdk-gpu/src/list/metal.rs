@@ -3284,8 +3284,10 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
-                    r.current.stream.draw(kind, first, vertices, instances, first_instance);
-                    r.conservative_repeat(p, |s| s.draw(kind, first, vertices, instances, first_instance));
+                    if !hide_wires(p) {
+                        r.current.stream.draw(kind, first, vertices, instances, first_instance);
+                        r.conservative_repeat(p, |s| s.draw(kind, first, vertices, instances, first_instance));
+                    }
                 }
             }
             r.snap_after_call(p, "draw", u64::from(instances));
@@ -3342,8 +3344,10 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                         s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
                         s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                     };
-                    emit(&mut r.current.stream);
-                    r.conservative_repeat(p, emit);
+                    if !hide_wires(p) {
+                        emit(&mut r.current.stream);
+                        r.conservative_repeat(p, emit);
+                    }
                 }
             }
             r.snap_after_call(p, "draw_idx", u64::from(instances));
@@ -3355,8 +3359,10 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
-            r.current.stream.draw_mesh([x, y, z], p.threads);
-            r.conservative_repeat(p, |s| s.draw_mesh([x, y, z], p.threads));
+            if !hide_wires(p) {
+                r.current.stream.draw_mesh([x, y, z], p.threads);
+                r.conservative_repeat(p, |s| s.draw_mesh([x, y, z], p.threads));
+            }
             r.snap_after_call(p, "mesh", u64::from(x) * u64::from(y) * u64::from(z));
         }
     });
@@ -3521,6 +3527,15 @@ fn conservative_offsets() -> &'static [(f32, f32)] {
         };
         conservative_grid(n)
     })
+}
+
+/// `MACBOX_HIDE_WIRES=1`: skip the draws of scene pipelines that ask for
+/// conservative rasterization (`Raster::scene`: thin wires and rails)
+/// instead of drawing them. A diagnostic and a stopgap: without
+/// conservative rasterization such geometry can break up into dots.
+fn hide_wires(p: &crate::pipeline::metal::MetalPipeline) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    p.raster.scene && *ON.get_or_init(|| std::env::var("MACBOX_HIDE_WIRES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The `n` by `n` grid of offsets over [-0.5, 0.5] in both axes, without
@@ -5167,8 +5182,10 @@ impl Recording {
                 }
             }
         };
-        emit(&mut self.current.stream);
-        self.conservative_repeat(p, emit);
+        if !hide_wires(p) {
+            emit(&mut self.current.stream);
+            self.conservative_repeat(p, emit);
+        }
         let ind_tag = if kind == 3 { "ind_mesh" } else if kind == 1 { "ind_idx" } else { "ind_gfx" };
         self.snap_after_call(p, ind_tag, u64::from(max));
         true

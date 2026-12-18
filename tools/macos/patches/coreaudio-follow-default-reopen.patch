@@ -1,0 +1,91 @@
+winecoreaudio: follow the macOS output for a stream reopened on the default.
+
+coreaudio-follow-default-output.patch lets a render stream follow macOS
+only when it is opened on the device macOS has as its default now. mmdevapi
+asks the driver for the default endpoint once, when it lists the devices,
+and names that endpoint as the default from then on. A client that reopens
+its stream on "the default endpoint" after a switch therefore names the
+device that was the default when the devices were listed, and the reopened
+stream stays pinned to the device the user has just switched away from.
+
+Remember the output device last reported to mmdevapi as the default. A
+render stream opened on it is opened on the device macOS has now instead,
+so it is a stream on the current default: it uses
+kAudioUnitSubType_DefaultOutput and follows macOS from there.
+
+The driver receives only a device id, so a render stream explicitly opened
+on the device that was the default when the devices were listed cannot be
+told apart from one opened on "the default endpoint"; after a switch, such a
+stream follows macOS to the new default too. MACBOX_AUDIO_FOLLOW_DEFAULT=0
+pins every stream to the device it was opened on.
+
+The remembered device is a single 32-bit id written during listing and read
+at stream creation, possibly on different threads. Only the latest value
+matters, so it is accessed with relaxed atomics rather than under a lock.
+
+This patch leaves the lines of coreaudio-follow-default-output.patch alone,
+so both still reverse cleanly once applied.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Apply after
+coreaudio-follow-default-output.patch; applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -110,6 +110,34 @@
+ 
+ static ULONG_PTR zero_bits = 0;
+ 
++/* The output device last reported to mmdevapi as the default endpoint.
++ * mmdevapi asks once, when it lists the devices, and names that endpoint as
++ * the default from then on, whatever macOS has moved to since.
++ * Endpoint listing writes it and stream creation reads it, possibly on
++ * different threads. It is one 32-bit id and only the latest value matters,
++ * so relaxed atomic loads and stores are enough and no lock is needed. */
++static AudioDeviceID listed_default_output = kAudioObjectUnknown;
++
++/* Defined with the default output handling further down. */
++static BOOL follow_default_output(void);
++static AudioDeviceID default_output_dev_id(void);
++
++/* A render stream opened on the device mmdevapi still names as the default
++ * endpoint is a stream on the default endpoint, so it is opened on the
++ * device macOS has now and follows it from there. The driver only gets a
++ * device id, so an explicit choice of that device looks the same. */
++static AudioDeviceID listed_default_to_current(EDataFlow flow, AudioDeviceID id)
++{
++    AudioDeviceID cur;
++
++    if (flow != eRender || !follow_default_output() || id == kAudioObjectUnknown)
++        return id;
++    if (id != __atomic_load_n(&listed_default_output, __ATOMIC_RELAXED))
++        return id;
++    cur = default_output_dev_id();
++    return cur != kAudioObjectUnknown ? cur : id;
++}
++
+ static NTSTATUS unix_not_implemented(void *args)
+ {
+     return STATUS_SUCCESS;
+@@ -345,7 +373,11 @@
+         }
+         CFRelease(info[i].name);
+         CFRelease(info[i].uid);
+-        if(info[i].id == default_id) params->default_idx = i;
++        if(info[i].id == default_id){
++            params->default_idx = i;
++            if(params->flow == eRender)
++                __atomic_store_n(&listed_default_output, default_id, __ATOMIC_RELAXED);
++        }
+     }
+     free(info);
+ 
+@@ -787,6 +819,7 @@
+     stream->period = params->period;
+     stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
+     stream->dev_id = dev_id_from_device(params->device);
++    stream->dev_id = listed_default_to_current(params->flow, stream->dev_id);
+     stream->flow = params->flow;
+     stream->flags = params->flags;
+     stream->share = params->share;

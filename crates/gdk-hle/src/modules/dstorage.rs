@@ -428,6 +428,15 @@ const STAGING: u64 = 32 << 20;
 /// winner before pausing bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
 
+/// Maximum same-class status batches that may finish ahead of an older waiting
+/// status batch before that batch is promoted to prevent starvation.
+const MAX_BATCH_BYPASS: u64 = 8;
+
+/// Byte weight of a single request for scheduling and batch sizing.
+fn request_size(request: &Request) -> u64 {
+    u64::from(request.destination_size.max(request.source_size)).max(1)
+}
+
 #[derive(Clone, Copy)]
 struct BlockedWinner {
     lane: u64,
@@ -455,6 +464,7 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    batch_completions: [u64; 3],
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -523,6 +533,14 @@ struct Lane {
     statuses: BTreeMap<u64, Status>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
+    /// Earliest submitted status entry ahead of `reads.first_key_value()`,
+    /// total unstarted bytes before it, and the class completion epoch when
+    /// it became the lane's head batch. Kept in O(1) per request so workers
+    /// drain one status batch to completion instead of interleaving N queues.
+    head_batch_status: Option<u64>,
+    head_batch_remaining: u64,
+    head_batch_epoch: u64,
+
     closed: bool,
     /// Whether the queue submits itself half full (unless the title
     /// disabled that, [`options_on`]).
@@ -565,6 +583,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
+                    batch_completions: [0; 3],
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
@@ -710,19 +729,44 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any). When it has not, the
-    /// most deserving read that needs no staging (raw, or from memory) goes
-    /// ahead of it rather than the worker sleeping: those never take room
-    /// the waiting read needs, so it still starts as soon as it fits.
+    /// Starts the next read of the class with the least virtual time. Within
+    /// that class, lanes with a pending status entry are drained batch by
+    /// batch (shortest remaining batch first, with an aging cap so large
+    /// batches cannot starve) so status entries flip promptly instead of
+    /// stalling behind N-way per-request interleaving across equal-priority
+    /// queues. Status-free lanes fall back to byte-fair round robin (`l.clock`).
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
+        let completions = self.batch_completions[class];
+        let id = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
-            .min()?;
+            .filter_map(|(&id, l)| {
+                let first_seq = *l.reads.keys().next()?;
+                let key = match l.head_batch_status {
+                    Some(status_seq) => {
+                        let waited = completions.saturating_sub(l.head_batch_epoch);
+                        if waited >= MAX_BATCH_BYPASS {
+                            // Starvation-protected: drain oldest waiting batch next.
+                            (0u8, status_seq, l.head_batch_remaining, first_seq, id)
+                        } else {
+                            // Shortest remaining status batch first; as reads start
+                            // `head_batch_remaining` shrinks, keeping workers focused
+                            // on finishing this batch's status entry.
+                            (1u8, l.head_batch_remaining, status_seq, first_seq, id)
+                        }
+                    }
+                    // A continuous stream of short status batches must also
+                    // yield to a lane whose caller never submits a status.
+                    None if completions.saturating_sub(l.head_batch_epoch) >= MAX_BATCH_BYPASS => {
+                        (0u8, first_seq, 0, first_seq, id)
+                    }
+                    None => (2u8, l.clock, first_seq, first_seq, id),
+                };
+                Some((key, id))
+            })
+            .min_by_key(|&(k, _)| k)?
+            .1;
         let (&seq, &request) = self.lanes.get(&id)?.reads.first_key_value()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -790,7 +834,28 @@ impl Lanes {
         let class = lane.class;
         lane.running.insert(seq);
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let completions = self.batch_completions[class];
+        let size = request_size(&request);
+        let mut completed_batch = false;
+        if let Some(status_seq) = lane.head_batch_status
+            && seq < status_seq
+        {
+            lane.head_batch_remaining = lane.head_batch_remaining.saturating_sub(size);
+            if lane
+                .reads
+                .first_key_value()
+                .is_none_or(|(&next_seq, _)| next_seq > status_seq)
+            {
+                completed_batch = true;
+                lane.recompute_head_batch(completions + 1);
+            }
+        }
+        if completed_batch {
+            self.batch_completions[class] += 1;
+        }
+        if lane.head_batch_status.is_none() {
+            lane.head_batch_epoch = self.batch_completions[class];
+        }
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
@@ -901,6 +966,10 @@ impl Lanes {
             }
         }
         lane.flush();
+        if before == 0 {
+            lane.head_batch_epoch = self.batch_completions[class];
+        }
+        lane.recompute_head_batch(self.batch_completions[class]);
         lane.reads.len() - before
     }
 }
@@ -918,9 +987,37 @@ impl Lane {
             statuses: BTreeMap::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
+            head_batch_status: None,
+            head_batch_remaining: 0,
+            head_batch_epoch: 0,
             closed: false,
             auto_submit: true,
         }
+    }
+
+    /// Recomputes the earliest status entry that still has unstarted reads
+    /// ahead of it, plus the total bytes of those reads. Preserves the batch's
+    /// aging epoch if the same status entry remains at the head.
+    fn recompute_head_batch(&mut self, epoch: u64) {
+        let Some((&first_read, _)) = self.reads.first_key_value() else {
+            self.head_batch_status = None;
+            self.head_batch_remaining = 0;
+            return;
+        };
+        let Some((&status_seq, _)) = self.statuses.range((first_read + 1)..).next() else {
+            self.head_batch_status = None;
+            self.head_batch_remaining = 0;
+            return;
+        };
+        if self.head_batch_status != Some(status_seq) {
+            self.head_batch_status = Some(status_seq);
+            self.head_batch_epoch = epoch;
+        }
+        self.head_batch_remaining = self
+            .reads
+            .range(..status_seq)
+            .map(|(_, r)| request_size(r))
+            .sum();
     }
 
     /// Requests and status entries held, submitted or not.
@@ -1841,6 +1938,7 @@ mod tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
+            batch_completions: [0; 3],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -2416,5 +2514,123 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+    #[test]
+    fn same_class_status_batches_drain_to_completion_without_interleaving() {
+        let mut l = lanes(STAGING);
+        let mut arrays = Vec::new();
+        for id in 0..8u64 {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..4 {
+                read(&mut l, id, 0, 4096);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(id);
+            arrays.push(array);
+        }
+        // Draining one status batch at a time means lane 0 flips after 4 reads,
+        // lane 1 after 8, etc., instead of all 8 stalling until reads 25..32.
+        for step in 1..=32usize {
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+            let completed = arrays
+                .iter()
+                .filter(|&&a| result(a.cast(), 0) == S_OK)
+                .count();
+            assert_eq!(completed, step / 4, "step {step}");
+        }
+        for array in arrays {
+            release(array);
+        }
+    }
+
+    #[test]
+    fn smaller_status_batch_preempts_larger_without_starving_it() {
+        let mut l = lanes(STAGING);
+        let add_batch = |l: &mut Lanes, id: u64, count: usize, size: u32| {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..count {
+                read(l, id, 0, size);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(id);
+            array
+        };
+        let large = add_batch(&mut l, 0, 16, 4096);
+        let mut smalls = Vec::new();
+        for i in 1..=(MAX_BATCH_BYPASS + 2) {
+            smalls.push(add_batch(&mut l, i, 2, 1024));
+        }
+        // The first MAX_BATCH_BYPASS urgent small batches finish before the
+        // large preload, then the aging cap promotes the large preload so it
+        // finishes ahead of the remaining small batches (no starvation).
+        let mut completion_order = Vec::new();
+        let mut seen_large = false;
+        let mut seen_small = vec![false; smalls.len()];
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+            if !seen_large && result(large.cast(), 0) == S_OK {
+                seen_large = true;
+                completion_order.push(0u64);
+            }
+            for (idx, &a) in smalls.iter().enumerate() {
+                if !seen_small[idx] && result(a.cast(), 0) == S_OK {
+                    seen_small[idx] = true;
+                    completion_order.push((idx + 1) as u64);
+                }
+            }
+        }
+        assert_eq!(
+            completion_order.iter().position(|&id| id == 0),
+            Some(MAX_BATCH_BYPASS as usize),
+            "completion order: {completion_order:?}"
+        );
+        release(large);
+        for array in smalls {
+            release(array);
+        }
+    }
+
+    #[test]
+    fn status_free_lane_gets_a_turn_even_when_batches_keep_arriving() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        read(&mut l, 0, 0, 4096);
+        l.submit(0);
+        for _ in 0..=MAX_BATCH_BYPASS {
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            read(&mut l, 1, 0, 64);
+            l.lanes
+                .get_mut(&1)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(1);
+        }
+        for i in 0..=MAX_BATCH_BYPASS {
+            let job = l.start().unwrap();
+            assert_eq!(job.lane, u64::from(i < MAX_BATCH_BYPASS));
+            l.finish(&job, Ok(()));
+        }
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+        }
     }
 }

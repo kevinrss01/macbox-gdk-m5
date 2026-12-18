@@ -2,8 +2,8 @@
 //! quitting it or launching a new game first constrains it (its
 //! constrained-change routines run), then suspends it (its suspend routines
 //! run, and it has a second to save) and then ends the process. Closing the
-//! title's window does the same here; a new launch then starts `macbox`
-//! again, which waits for this process to be gone.
+//! title's window or quitting from the system does the same here; a new
+//! launch then starts `macbox` again, which waits for this process to be gone.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -667,6 +667,17 @@ extern "system" fn stand_in_proc(
             end_title("window closed", Box::new(|| {}));
             return 0;
         }
+        // The system ends the process (macOS's Quit, from the menu, its
+        // shortcut or the Dock; logging out) as soon as its windows have
+        // answered this. `end_title` ends it sooner, so never answer.
+        wm::WM_ENDSESSION if wparam != 0 => {
+            end_title("quit requested", Box::new(|| {}));
+            // The title's threads may still send this window messages.
+            pump();
+            loop {
+                std::thread::park();
+            }
+        }
         // No window menu from the keyboard (see `window_proc`): here it
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
@@ -1311,5 +1322,59 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    /// Set to a marker file's path in the child process of the test below.
+    const QUIT_CHILD: &str = "MACBOX_TEST_QUIT_CHILD";
+
+    extern "system" fn slow_suspend(_: u8, _: *mut c_void) {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(std::env::var_os(QUIT_CHILD).unwrap(), b"suspended").unwrap();
+    }
+
+    /// The system ends a process that has answered WM_ENDSESSION (Wine for
+    /// macOS's Quit): the answer must not come before the title has
+    /// suspended. In a child process, as the title's end is the process's.
+    #[test]
+    fn quitting_suspends_the_title_before_the_process_ends() {
+        if std::env::var_os(QUIT_CHILD).is_none() {
+            let marker =
+                std::env::temp_dir().join(format!("macbox-quit-{}", std::process::id()));
+            let name = "modules::lifecycle::tests::quitting_suspends_the_title_before_the_process_ends";
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(QUIT_CHILD, &marker)
+                .status()
+                .unwrap();
+            let suspended = std::fs::remove_file(&marker).is_ok();
+            assert!(suspended, "the process ended with the title still running");
+            assert_eq!(status.code(), Some(0));
+            return;
+        }
+        routines().push((1, slow_suspend, 0));
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("quit"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        let window = stand_in_of(hwnd);
+        assert!(!window.is_null());
+        // SAFETY: what winemac.drv does for Quit: it asks, tells, then ends
+        // the process.
+        unsafe {
+            assert_ne!(wm::SendMessageW(window, wm::WM_QUERYENDSESSION, 0, 0), 0);
+            wm::SendMessageW(window, wm::WM_ENDSESSION, 1, 0);
+            TerminateProcess(GetCurrentProcess(), 7);
+        }
     }
 }

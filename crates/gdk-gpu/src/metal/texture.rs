@@ -1683,6 +1683,63 @@ struct DirtyWork {
 /// frame, in turn.
 const CHECKS_PER_FRAME: usize = 64;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
+static NEXT_SMALL_CHECK: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of title memory of small untracked atlases
+/// ([`MetalTexture::small_atlas`]) checked each frame, and the most one may
+/// take: `MACBOX_METAL_ATLAS_CHECK_KB` (default 4096; 0: none, they wait
+/// their turn with the others, sampled).
+fn small_atlas_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        parse_atlas_kb(std::env::var("MACBOX_METAL_ATLAS_CHECK_KB").ok().as_deref())
+    })
+}
+
+fn parse_atlas_kb(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).saturating_mul(1024)
+}
+
+/// Of the viewed untracked textures `untracked` (indices into `viewed`)
+/// already uploaded, those whose change check runs this frame: small
+/// atlases up to [`small_atlas_bytes`] of them (all of them each frame
+/// while they fit), then [`CHECKS_PER_FRAME`] of the rest in turn.
+fn pick_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Arc<MetalTexture>>, timed: bool) {
+    if untracked.is_empty() {
+        return;
+    }
+    let (small, rest): (Vec<usize>, Vec<usize>) = untracked.iter().partition(|&&i| viewed[i].tex.small_atlas());
+    let mut n = 0usize;
+    if !small.is_empty() {
+        let budget = small_atlas_bytes();
+        let start = NEXT_SMALL_CHECK.load(Ordering::Relaxed) as usize;
+        let mut bytes = 0usize;
+        let mut taken = 0usize;
+        while taken < small.len() {
+            let t = &viewed[small[(start + taken) % small.len()]].tex;
+            let len = t.tracked_span().1;
+            if taken > 0 && bytes + len > budget {
+                break;
+            }
+            bytes += len;
+            out.push(t.clone());
+            taken += 1;
+        }
+        NEXT_SMALL_CHECK.fetch_add(taken as u64, Ordering::Relaxed);
+        n += taken;
+    }
+    if !rest.is_empty() {
+        let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
+        let k = CHECKS_PER_FRAME.min(rest.len());
+        for j in 0..k {
+            out.push(viewed[rest[(start + j) % rest.len()]].tex.clone());
+        }
+        n += k;
+    }
+    if timed {
+        UP_UNTRACKED_N.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
 
 static UP_SCAN_NS: AtomicU64 = AtomicU64::new(0);
 static UP_DETACH_NS: AtomicU64 = AtomicU64::new(0);
@@ -1856,7 +1913,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 }
                 pending.push(PendingTracked { tex: t, track_start: w_start, track_len: w_len, tried, mip_needed });
             } else {
-                let sum = sampled_sum(w_start, w_len);
+                let sum = t.untracked_check(w_start, w_len);
                 if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
                     continue;
                 }
@@ -2129,16 +2186,7 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
             }
             i += 1;
         }
-        if !untracked_indices.is_empty() {
-            let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
-            let n = CHECKS_PER_FRAME.min(untracked_indices.len());
-            if timed {
-                UP_UNTRACKED_N.fetch_add(n as u64, Ordering::Relaxed);
-            }
-            for k in 0..n {
-                out.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].tex.clone());
-            }
-        }
+        pick_untracked(&viewed, &untracked_indices, &mut out, timed);
         (out, detach)
     } else {
         if !new_viewed.is_empty() {
@@ -2189,16 +2237,7 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
                 }
             }
         }
-        if !untracked_indices.is_empty() {
-            let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
-            let n = CHECKS_PER_FRAME.min(untracked_indices.len());
-            if timed {
-                UP_UNTRACKED_N.fetch_add(n as u64, Ordering::Relaxed);
-            }
-            for k in 0..n {
-                out.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].tex.clone());
-            }
-        }
+        pick_untracked(&viewed, &untracked_indices, &mut out, timed);
         (out, Vec::new())
     };
     skip_unnamed(&mut todo);
@@ -3752,23 +3791,101 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 /// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
 /// copy of them (the title may unmap the memory meanwhile; the copy fails
 /// instead of faulting; reading word by word through the kernel cost tens
-/// of ms per texture); 1 for memory not all there. Only for memory the
-/// write watch does not track.
+/// of ms per texture); 1 for memory none of which is there. Only for memory
+/// the write watch does not track.
+#[cfg(test)]
 fn sampled_sum(at: usize, len: usize) -> u64 {
+    untracked_sum(at, len, false)
+}
+
+/// [`sampled_sum`], every word with `full` (CPU-written atlases: a glyph
+/// drawn between the samples changes no sample).
+///
+/// Memory partly there (a sparse atlas whose pages the title maps as it
+/// fills it) is read in 64 KiB pieces, then 4 KiB ones: holes read as
+/// zeros and count in the sum by where they are. It used to be 1 as a
+/// whole, and the upload of a texture with a checksum of 1 and memory not
+/// all committed is skipped, so such a texture was never uploaded at all
+/// without the write watch: its GPU copy stayed all zeros (the UI's glyph
+/// atlas: small letters missing).
+fn untracked_sum(at: usize, len: usize, full: bool) -> u64 {
     TILED.with(|buf| {
         let mut scratch = buf.borrow_mut();
         scratch.prepare(len, crate::frame::current());
         let slice = &mut scratch.bytes[..len];
-        if !crate::host::read_into(at as *const u8, slice) {
+        let mut holes: Vec<(usize, usize)> = Vec::new();
+        if !crate::host::read_into(at as *const u8, slice) && !read_pieces(at, slice, &mut holes) {
             return 1;
         }
         let mut sum = 0x9e37_79b9_7f4a_7c15u64;
-        for offset in (0..len.saturating_sub(8)).step_by(256) {
-            let word = u64::from_le_bytes(slice[offset..offset + 8].try_into().unwrap());
-            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+        let mix = |sum: u64, word: u64| (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+        if full {
+            let (words, rest) = slice.as_chunks::<8>();
+            for w in words {
+                sum = mix(sum, u64::from_le_bytes(*w));
+            }
+            let mut tail = [0u8; 8];
+            tail[..rest.len()].copy_from_slice(rest);
+            sum = mix(sum, u64::from_le_bytes(tail));
+        } else {
+            for offset in (0..len.saturating_sub(8)).step_by(256) {
+                sum = mix(sum, u64::from_le_bytes(slice[offset..offset + 8].try_into().unwrap()));
+            }
         }
-        sum | 1
+        SUM_HOLES.set(!holes.is_empty());
+        for (from, to) in holes {
+            sum = mix(sum, 0xd1b5_4a32_d192_ed03 ^ ((from as u64) << 32) ^ to as u64);
+        }
+        match sum | 1 {
+            1 => 3,
+            s => s,
+        }
     })
+}
+
+thread_local! {
+    /// Whether this thread's last [`untracked_sum`] found holes.
+    static SUM_HOLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reads `dst.len()` bytes at `at` in 64 KiB pieces (aligned), a piece that
+/// fails in 4 KiB pages, zeroing what cannot be read; the holes (offsets
+/// from `at`) into `holes`. Whether anything was read.
+fn read_pieces(at: usize, dst: &mut [u8], holes: &mut Vec<(usize, usize)>) -> bool {
+    let end = at + dst.len();
+    let mut any = false;
+    let piece = |from: usize, to: usize, dst: &mut [u8]| {
+        let d = &mut dst[from - at..to - at];
+        if crate::host::read_into(from as *const u8, d) {
+            true
+        } else {
+            d.fill(0);
+            false
+        }
+    };
+    let mut p = at;
+    while p < end {
+        let next = ((p >> 16) + 1).saturating_mul(1 << 16).min(end);
+        if piece(p, next, dst) {
+            any = true;
+        } else {
+            let mut q = p;
+            while q < next {
+                let n = ((q >> 12) + 1).saturating_mul(1 << 12).min(next);
+                if piece(q, n, dst) {
+                    any = true;
+                } else {
+                    match holes.last_mut() {
+                        Some((_, e)) if *e == q - at => *e = n - at,
+                        _ => holes.push((q - at, n - at)),
+                    }
+                }
+                q = n;
+            }
+        }
+        p = next;
+    }
+    any
 }
 
 impl MetalTexture {
@@ -4481,7 +4598,7 @@ impl MetalTexture {
             }
             (copy, zero, 0)
         } else {
-            let sum = sampled_sum(watch_start, watch_len);
+            let sum = self.untracked_check(watch_start, watch_len);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }
@@ -4501,6 +4618,42 @@ impl MetalTexture {
             return None;
         }
         Some((is_tracked, tried, copy, zero, sum))
+    }
+
+    /// Whether it looks like a CPU-written atlas (glyphs, UI): uncompressed,
+    /// one or two bytes a texel, at most [`small_atlas_bytes`] of memory.
+    /// Its change check hashes every byte and runs every frame within that
+    /// budget ([`pick_untracked`]), not in the turn of all untracked ones.
+    fn small_atlas(&self) -> bool {
+        let max = small_atlas_bytes();
+        max != 0
+            && !self.target
+            && !format::compressed(self.format)
+            && self.layout.as_ref().is_some_and(|l| l.desc.element_bytes <= 2 && (l.size as usize) <= max)
+    }
+
+    /// The change check of its untracked memory `[start, start + len)`:
+    /// [`untracked_sum`], every byte for a small atlas. Says once in a while
+    /// when the memory is only partly there.
+    fn untracked_check(&self, start: usize, len: usize) -> u64 {
+        SUM_HOLES.set(false);
+        let small_atlas = self.small_atlas();
+        let sum = untracked_sum(start, len, small_atlas);
+        if SUM_HOLES.get() && sum != 1 {
+            static SHOWN: AtomicU32 = AtomicU32::new(0);
+            if SHOWN.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    memory = format_args!("{:#x}", self.memory),
+                    w = self.width,
+                    h = self.height,
+                    format = self.format,
+                    len,
+                    small_atlas,
+                    "metal: untracked texture memory partly mapped: uploading what is there"
+                );
+            }
+        }
+        sum
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
@@ -5727,6 +5880,75 @@ mod tests {
         assert!(candidates(&[plane, map(a, 990, 0)]).is_empty());
     }
 
+    /// A sparse atlas: three 64 KiB pages reserved, the middle one not
+    /// committed. Its checksum is not 1 (which skipped its upload for good),
+    /// follows writes to the pages that are there, and tells which are.
+    #[test]
+    fn the_checksum_of_memory_partly_mapped_follows_what_is_there() {
+        const PAGE: usize = 1 << 16;
+        // SAFETY: a fresh reservation of ours; pages 0 and 2 committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        for p in [0, 2] {
+            // SAFETY: inside the reservation above.
+            let at = unsafe { VirtualAlloc((base + p * PAGE) as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+            assert_eq!(at as usize, base + p * PAGE);
+        }
+        // SAFETY: committed pages 0 and 2.
+        let page = |p: usize| unsafe { std::slice::from_raw_parts_mut((base + p * PAGE) as *mut u8, PAGE) };
+        assert!(!crate::host::read_into(base as *const u8, &mut vec![0; 3 * PAGE]), "one kernel copy fails");
+        for full in [false, true] {
+            page(0).fill(0);
+            page(2).fill(0);
+            let empty = untracked_sum(base, 3 * PAGE, full);
+            assert_ne!(empty, 1, "memory partly there is not 'nothing there'");
+            assert!(SUM_HOLES.get());
+            // A glyph in the last page, on a sampled word and off them.
+            page(2)[256] = 0xff;
+            let glyph = untracked_sum(base, 3 * PAGE, full);
+            assert_ne!(glyph, empty, "full={full}: a sampled word changed");
+            page(2)[300] = 0xff;
+            let second = untracked_sum(base, 3 * PAGE, full);
+            if full {
+                assert_ne!(second, glyph, "every byte is hashed");
+            } else {
+                assert_eq!(second, glyph, "between the samples");
+            }
+        }
+        // The middle page mapped (zeros): the same bytes, other holes.
+        page(2).fill(0);
+        let holes = untracked_sum(base, 3 * PAGE, true);
+        // SAFETY: inside the reservation.
+        unsafe { VirtualAlloc((base + PAGE) as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        let whole = untracked_sum(base, 3 * PAGE, true);
+        assert!(!SUM_HOLES.get());
+        assert_ne!(whole, holes);
+        // A hole inside a 64 KiB piece is found by 4 KiB pages.
+        // SAFETY: ours; decommits 4 KiB of the middle page.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree((base + PAGE + 8192) as *mut _, 4096, windows_sys::Win32::System::Memory::MEM_DECOMMIT);
+        }
+        let mut holes = Vec::new();
+        let mut dst = vec![0xaau8; 3 * PAGE];
+        assert!(read_pieces(base, &mut dst, &mut holes));
+        assert_eq!(holes, [(PAGE + 8192, PAGE + 12288)]);
+        assert!(dst.iter().all(|&b| b == 0), "holes read as zeros");
+        // Nothing there at all is still 1 (no upload).
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        let mut gone = Vec::new();
+        assert!(!read_pieces(base, &mut vec![0; 2 * 4096], &mut gone));
+        assert_eq!(untracked_sum(base, 2 * 4096, true), 1);
+    }
+
+    #[test]
+    fn the_atlas_budget_reads_kilobytes() {
+        assert_eq!(parse_atlas_kb(None), 4096 * 1024);
+        assert_eq!(parse_atlas_kb(Some(" 512 ")), 512 * 1024);
+        assert_eq!(parse_atlas_kb(Some("0")), 0);
+        assert_eq!(parse_atlas_kb(Some("x")), 4096 * 1024);
+    }
+
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
         let mut bytes = vec![0u8; 8192];
@@ -5837,6 +6059,85 @@ mod tests {
 
     /// Tests that use the upload queues (`UNTRIED`, `VIEWED`), one at a time.
     use crate::follow_mip::TEST_SERIAL as QUEUES;
+
+    /// The UI's glyph atlas without the write watch (`MACBOX_FAULT_TRACKING`
+    /// off, the macOS default): an R8 texture whose second 64 KiB page the
+    /// title has not mapped. Uploaded at first (it used to stay all zeros
+    /// for good), a glyph drawn between the checksum's samples is uploaded
+    /// the next frame, and so is the page once mapped.
+    #[test]
+    fn an_untracked_atlas_partly_mapped_is_uploaded_and_follows_glyph_writes() {
+        let name = "an_untracked_atlas_partly_mapped_is_uploaded_and_follows_glyph_writes";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        const PAGE: usize = 1 << 16;
+        const R8_UNORM: u32 = 61;
+        const W: u32 = 256;
+        const H: u32 = 512;
+        const LEN: usize = (W * H) as usize;
+        let resource = crate::resource::test_texture(u64::from(W), H, R8_UNORM, 1);
+        let (_, desc) = crate::resource::texture_memory(resource).expect("desc");
+        crate::object::release(resource);
+        // SAFETY: a fresh reservation of ours; only its first page committed.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(mem, 0);
+        // SAFETY: inside the reservation.
+        assert_eq!(unsafe { VirtualAlloc(mem as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, mem);
+        // SAFETY: the committed first page (and the second once committed).
+        let page = |p: usize| unsafe { std::slice::from_raw_parts_mut((mem + p * PAGE) as *mut u8, PAGE) };
+        page(0).fill(0x11);
+        let tex = Arc::new(make(mem, &desc, 0, 0).expect("Metal texture"));
+        assert!(tex.small_atlas());
+        // As without fault tracking.
+        tex.tracked_state.store(2, Ordering::Release);
+        add_slot(&tex);
+        let count = |linear: &[u8], v: u8| linear.iter().filter(|&&b| b == v).count();
+        let read_back = |stream: &mut Stream| -> Vec<u8> {
+            // SAFETY: a fresh allocation of ours.
+            let out = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!out.is_null());
+            let w = m.wrap(out, LEN).expect("wrap");
+            stream.download(tex.handle, 0, 0, [0; 3], [W, H, 1], w.handle, 0, u64::from(W), LEN as u64);
+            let serial = m.submit(stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            // SAFETY: the GPU is done with it.
+            let bytes = unsafe { std::slice::from_raw_parts(out, LEN) }.to_vec();
+            m.release(w.handle);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE) };
+            bytes
+        };
+        let frame = 1 << 41;
+        let mut stream = Stream::default();
+        let staging = refresh_viewed(frame, &mut stream);
+        let linear = read_back(&mut stream);
+        drop(staging);
+        assert_eq!(count(&linear, 0x11), PAGE, "the mapped page is uploaded");
+        assert_eq!(count(&linear, 0), LEN - PAGE, "the hole reads as zeros");
+        // A glyph off the sampled words (no runtime write notification).
+        page(0)[300] = 0x22;
+        let mut stream = Stream::default();
+        let staging = refresh_viewed(frame + 1, &mut stream);
+        let linear = read_back(&mut stream);
+        drop(staging);
+        assert_eq!(count(&linear, 0x22), 1, "the glyph reaches the GPU the next frame");
+        // The title maps the second page and draws into it.
+        // SAFETY: inside the reservation.
+        assert_eq!(unsafe { VirtualAlloc((mem + PAGE) as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, mem + PAGE);
+        page(1).fill(0x33);
+        let mut stream = Stream::default();
+        let staging = refresh_viewed(frame + 2, &mut stream);
+        let linear = read_back(&mut stream);
+        drop(staging);
+        assert_eq!(count(&linear, 0x33), PAGE, "the newly mapped page is uploaded");
+        remove_slot(&tex);
+        drop(tex);
+        // SAFETY: ours, no longer used by the GPU.
+        unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn a_copy_bound_again_after_its_memory_changed_is_uploaded_before_the_next_submission() {

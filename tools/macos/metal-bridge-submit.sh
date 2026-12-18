@@ -37,19 +37,22 @@ static u64 direct_render_end(const u64 *w, u64 words, u64 at)
     return words;
 }
 
-// A whole clear of the exact same sole color attachment kills the first
-// store. No intervening commands, partial clears, alias guesses, or changes
-// to depth/stencil. A possible separate encoder before that clear is a veto.
-static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 words,
-                                           u64 first_body, u64 prepass_limit)
+// A whole clear of the exact same sole attachment kills the first store.
+// Slots 0 and 40 are color 0 and depth; stencil is never considered.
+// No intervening commands, partial clears, alias guesses, or pre-clear work.
+static int adjacent_clear_kills_store(const u64 *o, const u64 *w, u64 words,
+                                     u64 first_body, u64 prepass_limit, unsigned slot)
 {
-    if (!o[0] || o[1] || o[2] > 2 || o[40] || o[44] || o[50] > 1 || o[51] > 1) return 0;
+    if (slot != 0 && slot != 40) return 0;
+    unsigned other = 40 - slot;
+    if (!o[slot] || o[slot + 1] || o[slot + 2] > 2 || o[other] || o[44]
+        || o[50] > 1 || o[51] > 1) return 0;
     u64 end = direct_render_end(w, words, first_body);
     if (words - end < 55) return 0;
     u64 next = end + 1;
     if (next >= prepass_limit || w[next] != (K_PASS | (53ull << 16))) return 0;
     const u64 *n = w + next + 1;
-    if (n[0] != o[0] || n[1] || n[2] != 1 || n[40] || n[44]
+    if (n[slot] != o[slot] || n[slot + 1] || n[slot + 2] != 1 || n[other] || n[44]
         || memcmp(o + 48, n + 48, 4 * sizeof(u64))) return 0;
     for (int i = 1; i < 8; i++)
         if (o[5 * i] || n[5 * i]) return 0;
@@ -58,6 +61,12 @@ static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 word
     if (next_end == words) return 0;
     // Do not reason about an empty clear folded forward into a third pass.
     return next_end != next_body || next_end + 1 == words || (w[next_end + 1] & 0xffff) != K_PASS;
+}
+
+static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 words,
+                                           u64 first_body, u64 prepass_limit)
+{
+    return adjacent_clear_kills_store(o, w, words, first_body, prepass_limit, 0);
 }
 
 // Returns 1 if an in-pass K_BARRIER that orders render work appears before
@@ -138,6 +147,10 @@ static NTSTATUS submit(void *p)
         int detile_jobs_used_n = 0;
         u64 detile_done_serial = 0;
         int detile_done_loaded = 0;
+        // What this submission took, until its command buffer is committed
+        // (`abandon_submission`).
+        u64 open_serial = 0, open_qseq = 0;
+        id<MTLCommandBuffer> open_cb = nil;
 #define DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
             a->bad = (pos); \
@@ -1898,9 +1911,9 @@ static NTSTATUS submit(void *p)
                 // clear, do not drop the store. A scanned region has already
                 // emitted its clamps before this encoder.
                 int force_store_for_split = pass_has_inpass_render_split(w, a->words, at + len);
+                u64 prepass_limit = clamped_at && scratch ? render_scan_end : a->words;
                 int drop_color_store = !force_store_for_split && opt_cb_stores
-                    && adjacent_clear_kills_color_store(o, w, a->words, at + len,
-                                                       clamped_at && scratch ? render_scan_end : a->words);
+                    && adjacent_clear_kills_color_store(o, w, a->words, at + len, prepass_limit);
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
@@ -1936,6 +1949,14 @@ static NTSTATUS submit(void *p)
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = force_store_for_split ? MTLStoreActionStore : stores[(dp[2] >> 8 & 0xff) % 2];
+                    // Limit the optimization to a whole, unlayered depth-only
+                    // target. Keep packed depth/stencil formats unchanged.
+                    if (!force_store_for_split && opt_cb_stores && da.texture.textureType == MTLTextureType2D
+                        && da.texture.pixelFormat == MTLPixelFormatDepth32Float
+                        && da.texture.sampleCount == 1 && o[48] == da.texture.width
+                        && o[49] == da.texture.height
+                        && adjacent_clear_kills_store(o, w, a->words, at + len, prepass_limit, 40))
+                        da.storeAction = MTLStoreActionDontCare;
                     double cd = as_float(dp[3]);
                     if (da.loadAction == MTLLoadActionClear
                         && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
@@ -3862,6 +3883,8 @@ static NTSTATUS submit(void *p)
             }
         }
         u64 serial = ++last_serial;
+        open_serial = serial;
+        open_cb = commands;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
@@ -3899,6 +3922,7 @@ static NTSTATUS submit(void *p)
             [commands encodeSignalEvent:event value:serial];
         }
         u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
+        open_qseq = qseq;
         if (qseq > 0) order_signal(commands, qseq);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
@@ -4036,6 +4060,9 @@ static NTSTATUS submit(void *p)
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
+        open_serial = 0;
+        open_qseq = 0;
+        open_cb = nil;
         sub_cb_committed = 1;
         detile_overflow = nil;
         detile_overflow_requested = 0;
@@ -4061,6 +4088,19 @@ static NTSTATUS submit(void *p)
         a->serial = serial;
         a->ok = 1;
         } @catch (NSException *ex) {
+            // First: nothing below may leave the serial or the order value
+            // pending. A command buffer that `commit` did commit before raising
+            // finishes them itself.
+            if ((open_serial || open_qseq) && !(open_cb && open_cb.status >= MTLCommandBufferStatusCommitted)) {
+                // A part committed earlier may still use this submission's
+                // detile slots, and nothing tracks when Metal completes it:
+                // retire them for good rather than reuse them on this serial.
+                if (open_serial && sub_cb_committed) {
+                    for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = UINT64_MAX;
+                    for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = UINT64_MAX;
+                }
+                abandon_submission(open_serial, &queue_order_seq, open_qseq);
+            }
             if (detile_overflow_requested) [detile_overflow endResidency];
             NSArray<NSString *> *syms = ex.callStackSymbols;
             fprintf(stderr, "macbox_metal: submit NSException async=%d step=%llu word=%llu/%llu kind=%llu len=%llu name=%s reason=%s\n",
@@ -4105,31 +4145,45 @@ static NTSTATUS submit(void *p)
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
 struct wait_args { u64 serial, timeout_ms, done; };
+// Waits until the completion handlers have finished every serial up to
+// `want` (`mark_serial_done`), `gpu_dead()` or `deadline_ns` (`now_ns`); the
+// contiguous serial they reached. Each sleep asks for at most 2 ms, so a
+// wake-up that crosses the waiter's check costs about one such slice (the
+// timeout requested, not a scheduling guarantee).
+static u64 wait_done_contiguous(u64 want, u64 deadline_ns)
+{
+    u64 cur = completed_serial();
+    if (cur >= want) return cur;
+    atomic_fetch_add(&done_waiters, 1);
+    pthread_mutex_lock(&done_wait_lock);
+    while ((cur = completed_serial()) < want && !gpu_dead()) {
+        u64 now = now_ns();
+        if (now >= deadline_ns) break;
+        u64 slice = deadline_ns - now < 2000000 ? deadline_ns - now : 2000000;
+        struct timespec rel = { 0, (long)slice };
+        pthread_cond_timedwait_relative_np(&done_wait_cv, &done_wait_lock, &rel);
+    }
+    pthread_mutex_unlock(&done_wait_lock);
+    atomic_fetch_sub(&done_waiters, 1);
+    return cur;
+}
+
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
+    u64 wait_from_ns = now_ns();
     @autoreleasepool {
         if (gpu_dead()) {
             mark_serial_done(a->serial);
             a->done = a->serial;
             return 0;
         }
-        pthread_mutex_lock(&submit_lock);
-        u64 d_target = a->serial < last_direct_serial ? a->serial : last_direct_serial;
-        u64 compute_at_wait = last_compute_serial;
-        u64 c_target = a->serial < compute_at_wait ? a->serial : compute_at_wait;
-        pthread_mutex_unlock(&submit_lock);
-        if (d_target > 0) {
-            [event waitUntilSignaledValue:d_target timeoutMS:a->timeout_ms];
-        }
-        if (compute_event && c_target > 0) {
-            [compute_event waitUntilSignaledValue:c_target timeoutMS:a->timeout_ms];
-        }
-        os_unfair_lock_lock(&done_lock);
-        u64 cur = done_contiguous;
-        os_unfair_lock_unlock(&done_lock);
-        u64 ev_val = event.signaledValue;
-        a->done = (compute_at_wait > 0) ? cur : (cur > ev_val ? cur : ev_val);
+        // A queue event can move before Metal has released unretained
+        // resources. Only the contiguous completion published by the
+        // handlers permits reuse. Both queues share one timeout budget.
+        u64 budget = a->timeout_ms > (UINT64_MAX - wait_from_ns) / 1000000
+            ? UINT64_MAX - wait_from_ns : a->timeout_ms * 1000000;
+        a->done = wait_done_contiguous(a->serial, wait_from_ns + budget);
     }
     return 0;
 }
@@ -4824,11 +4878,37 @@ static NTSTATUS poll_mouse(void *p)
 enum { GAMEPAD_SLOTS = 4 };
 static GCController *gamepad_slots[GAMEPAD_SLOTS];
 
+// Core Haptics levels below about 10% cannot be felt on a DualSense (measured:
+// 5% and less nothing, 10% and more felt), and titles often set levels that
+// low. A motor that is on therefore starts at a floor: speed x (0 to 1) plays
+// at floor + (1 - floor) * x, and 0 stays off.
+// tools/macos/tests/pad-haptics-floor.sh tests these two functions.
+static float gamepad_rumble_level(u64 speed, float base)
+{
+    if (!speed) return 0.0f;
+    if (speed > UINT16_MAX) speed = UINT16_MAX;
+    return base + (1.0f - base) * ((float)speed / UINT16_MAX);
+}
+
+// The floor from `MACBOX_PAD_RUMBLE_FLOOR` (`v`, NULL if unset): a fraction
+// up to 0.5, 0 for none. Anything else gives the default, 0.10 for a
+// DualSense (the only pad measured) and 0 for others.
+static float gamepad_rumble_floor_parse(const char *v, BOOL dualsense)
+{
+    const float fallback = dualsense ? 0.10f : 0.0f;
+    if (!v) return fallback;
+    char *end = NULL;
+    const double f = strtod(v, &end);
+    if (end == v || *end || !isfinite(f) || f < 0.0) return fallback;
+    return f < 0.5 ? (float)f : 0.5f;
+}
+
 struct gamepad_motor {
     CHHapticEngine *__strong engine;
     id<CHHapticPatternPlayer> __strong player;
     NSTimeInterval start_time;
     u64 speed;
+    float floor;  // of the controller last given this motor's slot
 };
 static struct gamepad_motor gamepad_motors[GAMEPAD_SLOTS][2];
 
@@ -4866,7 +4946,7 @@ static BOOL play_gamepad_motor(struct gamepad_motor *motor, BOOL start)
         ? motor->start_time : CHHapticTimeImmediate;
     CHHapticDynamicParameter *level = [[CHHapticDynamicParameter alloc]
         initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
-        value:(float)motor->speed / UINT16_MAX relativeTime:0];
+        value:gamepad_rumble_level(motor->speed, motor->floor) relativeTime:0];
     return [motor->player sendParameters:@[level] atTime:time error:nil];
 }
 
@@ -4940,6 +5020,344 @@ static void set_gamepad_motor(struct gamepad_motor *motor, GCDeviceHaptics *hapt
     }
 }
 
+// A wired Xbox controller: GameController offers it haptics with every
+// locality and Core Haptics takes every call, yet Apple's driver sends the
+// pad nothing, so the title's rumble would be lost (and SDL's Xbox driver
+// does not take wired pads on macOS, so XInput cannot reach it either). The
+// driver publishes the pad as an IOHIDDevice whose reports are the
+// controller's own packets, with the packet's command byte as the report id.
+// It declares output report 1 of 12 bytes and sends a report-1 buffer as it
+// is, so a 13-byte rumble packet written as report 1 reaches the motors; the
+// rumble command's own id (9) is refused. The device is recognised by that
+// shape (USB transport, gamepad usage, the pass-through driver among its
+// classes, output report 1 of 12 bytes), never by vendor or product ids: if a
+// future macOS changes it, nothing matches and Core Haptics is used as
+// before. `MACBOX_PAD_USB_RUMBLE=0` turns this path off.
+// tools/macos/tests/pad-usb-rumble.sh tests the pure part below and, with
+// --probe, runs the whole path on a connected pad.
+enum { PAD_USB_PACKET = 13 };
+// A packet runs for a time it carries and the pad then stops by itself. A
+// process that dies with a motor on must not leave it running, so each packet
+// asks for 1.5 s (in the packet's 10 ms units) and is sent again every second
+// while a motor is on; a dead process's pad falls silent within 1.5 s.
+static const uint8_t pad_usb_run_ticks = 150;
+static const double pad_usb_refresh_seconds = 1.0;
+
+// A motor speed (0 to 65535) as the packet's level (0 to 100), rounded; a
+// motor the title turns on never gets level 0.
+static uint8_t pad_usb_level(u64 speed)
+{
+    if (!speed) return 0;
+    if (speed > UINT16_MAX) speed = UINT16_MAX;
+    const u64 level = (speed * 100 + UINT16_MAX / 2) / UINT16_MAX;
+    return level ? (uint8_t)level : 1;
+}
+
+// The rumble packet: command 9, no options, sequence number 0, 9 bytes of
+// payload. The pad drops a packet whose counted sequence number is not newer
+// than one it has seen; 0 is always taken. Payload: a reserved byte, the motor
+// mask (both triggers, both handles), the left and right trigger motors (0:
+// the title's rumble has none), the strong (low-frequency, left) and the weak
+// (high-frequency, right) motor, the run time, a start delay, and the runs
+// after the first. Both levels 0 with run time 0 stops the motors at once.
+static void pad_usb_packet(uint8_t p[PAD_USB_PACKET], u64 low, u64 high)
+{
+    const uint8_t strong = pad_usb_level(low), weak = pad_usb_level(high);
+    const uint8_t packet[PAD_USB_PACKET] = {
+        0x09, 0x00, 0x00, 0x09,
+        0x00, 0x0f, 0, 0, strong, weak, strong || weak ? pad_usb_run_ticks : 0, 0, 0,
+    };
+    memcpy(p, packet, sizeof packet);
+}
+
+// The bits that a HID report descriptor gives output report `id`, or -1 for a
+// descriptor this short reader does not follow (push, pop, long items) or one
+// that is cut short.
+static long pad_usb_output_bits(const uint8_t *d, size_t n, u64 id)
+{
+    u64 report = 0, size = 0, count = 0, bits = 0;
+    for (size_t i = 0; i < n;) {
+        const uint8_t item = d[i];
+        const size_t len = (item & 3) == 3 ? 4 : item & 3;
+        if (item == 0xfe || i + 1 + len > n) return -1;
+        u64 v = 0;
+        for (size_t k = 0; k < len; k++) v |= (u64)d[i + 1 + k] << (8 * k);
+        switch (item & 0xfc) {
+        case 0x84: report = v; break;           // report id
+        case 0x74: size = v; break;             // report size
+        case 0x94: count = v; break;            // report count
+        case 0xa4: case 0xb4: return -1;        // push, pop
+        case 0x90:                              // output
+            if (report == id) bits += size * count;
+            if (bits > 1u << 20) return -1;
+            break;
+        }
+        i += 1 + len;
+    }
+    return (long)bits;
+}
+
+// Whether an IOHIDDevice's registry properties have the shape described
+// above. Each argument is the property as the registry gives it (any type).
+static BOOL pad_usb_shape(id transport, id usage_page, id usage, id classes, id descriptor)
+{
+    if (![transport isKindOfClass:[NSString class]] || ![transport isEqualToString:@"USB"]) return NO;
+    if (![usage_page isKindOfClass:[NSNumber class]] || [usage_page unsignedLongLongValue] != 1) return NO;
+    if (![usage isKindOfClass:[NSNumber class]] || [usage unsignedLongLongValue] != 5) return NO;
+    if (![classes isKindOfClass:[NSArray class]] || ![classes containsObject:@"XboxHIDDevice"]) return NO;
+    if (![descriptor isKindOfClass:[NSData class]]) return NO;
+    NSData *data = descriptor;
+    return pad_usb_output_bits(data.bytes, data.length, 1) == 8 * (PAD_USB_PACKET - 1);
+}
+
+// GameController has no public link from a controller to its HID device. A
+// wired Xbox pad's extended gamepad is a GCXboxGamepad whose vendorName is
+// the HID device's product name. `names` holds, in GameController's order,
+// each controller's vendorName if its gamepad is a GCXboxGamepad (NSNull
+// otherwise); `products`, the product names of the devices of the right
+// shape. Enumeration order can differ between APIs. Require a unique
+// match on each side so one player's commands cannot drive another pad.
+static long pad_usb_pair(NSArray *names, NSUInteger which, NSArray *products)
+{
+    if (which >= names.count) return -1;
+    id name = names[which];
+    if (![name isKindOfClass:[NSString class]] || ![name length]) return -1;
+    for (NSUInteger i = 0; i < names.count; i++) {
+        if (i != which && [names[i] isEqual:name]) return -1;
+    }
+    long found = -1;
+    for (NSUInteger i = 0; i < products.count; i++) {
+        if (![products[i] isEqual:name]) continue;
+        if (found >= 0) return -1;
+        found = (long)i;
+    }
+    return found;
+}
+
+static void gamepad_haptics_rumble(u64 slot, GCController *controller, u64 low, u64 high);
+
+// Per slot, only on the haptics queue: IOHIDDeviceSetReport is synchronous
+// with no timeout, so it never runs on the title's thread.
+struct pad_usb {
+    GCController *__weak controller; // the controller `device` was looked up for
+    BOOL looked;
+    IOHIDDeviceRef device;           // open; NULL: the slot uses Core Haptics
+    u64 entry;                       // its registry entry id
+    u64 low, high;                   // the speeds the pad is running
+    dispatch_source_t timer;         // resends them while a motor is on
+};
+static struct pad_usb pad_usb_slots[GAMEPAD_SLOTS];
+// Registry entry ids of devices a write failed on: never used again.
+static NSMutableSet<NSNumber *> *pad_usb_failed;
+
+static BOOL pad_usb_off(void)
+{
+    static dispatch_once_t once;
+    static BOOL off;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MACBOX_PAD_USB_RUMBLE");
+        off = v && (!strcmp(v, "0") || !strcmp(v, "off"));
+    });
+    return off;
+}
+
+static IOReturn pad_usb_write(struct pad_usb *s, u64 low, u64 high)
+{
+    uint8_t packet[PAD_USB_PACKET];
+    pad_usb_packet(packet, low, high);
+    return IOHIDDeviceSetReport(s->device, kIOHIDReportTypeOutput, 1, packet, sizeof packet);
+}
+
+// The opened HID device of `controller`, or NULL.
+static IOHIDDeviceRef pad_usb_find(GCController *controller, u64 *entry)
+{
+    if (![controller.extendedGamepad isKindOfClass:[GCXboxGamepad class]]) return NULL;
+    NSMutableArray *names = [NSMutableArray array];
+    NSUInteger which = NSNotFound;
+    for (GCController *c in [GCController controllers]) {
+        if (!c.extendedGamepad) continue;
+        if (c == controller) which = names.count;
+        NSString *name = [c.extendedGamepad isKindOfClass:[GCXboxGamepad class]] ? c.vendorName : nil;
+        [names addObject:name ?: (id)[NSNull null]];
+    }
+    if (which == NSNotFound) return NULL;
+
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOHIDDeviceKey), &it) != KERN_SUCCESS)
+        return NULL;
+    NSMutableArray<NSArray *> *found = [NSMutableArray array]; // location, product, entry id
+    for (io_service_t service; (service = IOIteratorNext(it));) {
+        id (^property)(const char *) = ^id(const char *key) {
+            CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+            id v = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0));
+            CFRelease(k);
+            return v;
+        };
+        id product = property(kIOHIDProductKey), location = property(kIOHIDLocationIDKey);
+        uint64_t entry_id = 0;
+        if (pad_usb_shape(property(kIOHIDTransportKey), property(kIOHIDPrimaryUsagePageKey),
+                          property(kIOHIDPrimaryUsageKey), property("IOUserClasses"),
+                          property(kIOHIDReportDescriptorKey))
+            && [product isKindOfClass:[NSString class]]
+            && IORegistryEntryGetRegistryEntryID(service, &entry_id) == KERN_SUCCESS) {
+            [found addObject:@[[location isKindOfClass:[NSNumber class]] ? location : @0, product, @(entry_id)]];
+        }
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(it);
+    [found sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[0] compare:b[0]]; }];
+    NSMutableArray *products = [NSMutableArray array];
+    for (NSArray *f in found) [products addObject:f[1]];
+    const long index = pad_usb_pair(names, which, products);
+    if (index < 0) return NULL;
+    NSNumber *chosen = found[(NSUInteger)index][2];
+    if ([pad_usb_failed containsObject:chosen]) return NULL;
+
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+        IORegistryEntryIDMatching(chosen.unsignedLongLongValue));
+    if (!service) return NULL;
+    IOHIDDeviceRef device = IOHIDDeviceCreate(kCFAllocatorDefault, service);
+    IOObjectRelease(service);
+    if (!device) return NULL;
+    // Not seized: GameController keeps reading the pad.
+    if (IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        CFRelease(device);
+        return NULL;
+    }
+    *entry = chosen.unsignedLongLongValue;
+    return device;
+}
+
+// Lets go of the slot's device, stopping its motors first if asked.
+static void pad_usb_release(struct pad_usb *s, BOOL stop)
+{
+    if (s->timer) dispatch_source_cancel(s->timer);
+    s->timer = nil;
+    if (s->device) {
+        if (stop && (s->low || s->high)) pad_usb_write(s, 0, 0);
+        IOHIDDeviceClose(s->device, kIOHIDOptionsTypeNone);
+        CFRelease(s->device);
+        s->device = NULL;
+    }
+    s->low = s->high = 0;
+}
+
+// A write failed: the device is not used again (a later macOS may have
+// changed the driver), and the slot goes back to Core Haptics.
+static void pad_usb_fail(u64 slot, struct pad_usb *s, IOReturn r)
+{
+    fprintf(stderr, "macbox_metal: gamepad slot %llu: rumble write to the USB HID device failed (0x%x), "
+            "using Core Haptics for this pad\n", (unsigned long long)slot, (unsigned)r);
+    if (!pad_usb_failed) pad_usb_failed = [NSMutableSet set];
+    [pad_usb_failed addObject:@(s->entry)];
+    pad_usb_release(s, NO);
+}
+
+// Resends the running speeds a second after the last packet, before its run
+// time ends, so the motors keep turning while the title wants them to.
+static void pad_usb_keep(u64 slot, struct pad_usb *s)
+{
+    if (!s->timer) {
+        s->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gamepad_haptics_queue());
+        dispatch_source_set_event_handler(s->timer, ^{
+            struct pad_usb *t = &pad_usb_slots[slot];
+            if (!t->device || !(t->low || t->high)) return;
+            const IOReturn r = pad_usb_write(t, t->low, t->high);
+            if (r == kIOReturnSuccess) return;
+            GCController *controller = t->controller;
+            const u64 low = t->low, high = t->high;
+            pad_usb_fail(slot, t, r);
+            if (controller) gamepad_haptics_rumble(slot, controller, low, high);
+        });
+        dispatch_resume(s->timer);
+    }
+    const int64_t every = (int64_t)(pad_usb_refresh_seconds * NSEC_PER_SEC);
+    dispatch_source_set_timer(s->timer, dispatch_time(DISPATCH_TIME_NOW, every), (uint64_t)every, NSEC_PER_SEC / 20);
+}
+
+// Sends `slot`'s rumble to its controller's USB HID device. NO if it has
+// none (or a write just failed): the caller uses Core Haptics.
+static BOOL pad_usb_rumble(u64 slot, GCController *controller, u64 low, u64 high)
+{
+    if (pad_usb_off() || slot >= GAMEPAD_SLOTS) return NO;
+    struct pad_usb *s = &pad_usb_slots[slot];
+    if (!s->looked || s->controller != controller) {
+        pad_usb_release(s, YES);
+        s->controller = controller;
+        s->looked = YES;
+        s->device = pad_usb_find(controller, &s->entry);
+        static uint32_t said;
+        if (s->device && !(said & (1u << slot))) {
+            said |= 1u << slot;
+            fprintf(stderr, "macbox_metal: gamepad slot %llu: rumble goes to the pad's USB HID device "
+                    "(Core Haptics does not reach a wired Xbox controller)\n", (unsigned long long)slot);
+        }
+    }
+    if (!s->device) return NO;
+    if (pad_usb_level(low) == pad_usb_level(s->low) && pad_usb_level(high) == pad_usb_level(s->high))
+        return YES;
+    const IOReturn r = pad_usb_write(s, low, high);
+    if (r != kIOReturnSuccess) {
+        pad_usb_fail(slot, s, r);
+        return NO;
+    }
+    s->low = low;
+    s->high = high;
+    if (low || high) {
+        pad_usb_keep(slot, s);
+    } else if (s->timer) {
+        dispatch_source_cancel(s->timer);
+        s->timer = nil;
+    }
+    return YES;
+}
+
+// The slot's controller changed, went away, or the process ends: stop the
+// motors and look the device up again for the next controller.
+static void pad_usb_stop(u64 slot)
+{
+    if (slot >= GAMEPAD_SLOTS) return;
+    struct pad_usb *s = &pad_usb_slots[slot];
+    pad_usb_release(s, YES);
+    s->controller = nil;
+    s->looked = NO;
+}
+
+static void gamepad_haptics_rumble(u64 slot, GCController *controller, u64 low, u64 high)
+{
+    GCDeviceHaptics *haptics = controller.haptics;
+    if (!haptics) return;
+    struct gamepad_motor *motors = gamepad_motors[slot];
+    // Taken from the controller on every call, as slots are reused when
+    // pads are swapped; a playing motor uses it from its next speed change.
+    static float floors[2];  // other pads, DualSense
+    static BOOL floors_read;
+    if (!floors_read) {
+        floors_read = YES;
+        const char *v = getenv("MACBOX_PAD_RUMBLE_FLOOR");
+        floors[0] = gamepad_rumble_floor_parse(v, NO);
+        floors[1] = gamepad_rumble_floor_parse(v, YES);
+    }
+    const BOOL dualsense = [controller.extendedGamepad isKindOfClass:[GCDualSenseGamepad class]];
+    const float base = floors[dualsense ? 1 : 0];
+    motors[0].floor = motors[1].floor = base;
+    static uint32_t said;
+    if (base > 0.0f && (low || high) && !(said & (1u << slot))) {
+        said |= 1u << slot;
+        fprintf(stderr, "macbox_metal: gamepad slot %llu: rumble starts at %.0f%% on this pad, "
+                "so faint levels can be felt (MACBOX_PAD_RUMBLE_FLOOR)\n",
+                (unsigned long long)slot, base * 100.0);
+    }
+    NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
+    if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
+        [localities containsObject:GCHapticsLocalityRightHandle]) {
+        set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityLeftHandle, low);
+        set_gamepad_motor(&motors[1], haptics, GCHapticsLocalityRightHandle, high);
+    } else {
+        set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityDefault, MAX(low, high));
+    }
+}
+
 struct rumble_gamepad_args { u64 slot, low, high, native; };
 // The last speeds sent to each slot's controller: titles set rumble every
 // frame, and unchanged speeds need no work on the haptics queue.
@@ -4970,17 +5388,8 @@ static NTSTATUS rumble_gamepad(void *p)
         gamepad_rumble_sent[slot][0] = low;
         gamepad_rumble_sent[slot][1] = high;
         dispatch_async(gamepad_haptics_queue(), ^{
-            GCDeviceHaptics *haptics = controller.haptics;
-            if (!haptics) return;
-            struct gamepad_motor *motors = gamepad_motors[slot];
-            NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
-            if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
-                [localities containsObject:GCHapticsLocalityRightHandle]) {
-                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityLeftHandle, low);
-                set_gamepad_motor(&motors[1], haptics, GCHapticsLocalityRightHandle, high);
-            } else {
-                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityDefault, MAX(low, high));
-            }
+            if (!pad_usb_rumble(slot, controller, low, high))
+                gamepad_haptics_rumble(slot, controller, low, high);
         });
     }
     return 0;
@@ -5125,6 +5534,7 @@ static NTSTATUS poll_gamepad(void *p)
                 dispatch_async(gamepad_haptics_queue(), ^{
                     stop_gamepad_motor(&gamepad_motors[slot][0]);
                     stop_gamepad_motor(&gamepad_motors[slot][1]);
+                    pad_usb_stop(slot);
                 });
             }
             gamepad_slots[slot] = matched;
@@ -6618,6 +7028,14 @@ static NTSTATUS shutdown_gpu(void *p)
             gamepad_effect(&off);
             off.target = 1;
             gamepad_effect(&off);
+            // A wired pad's motors would otherwise run out their last packet
+            // (up to 1.5 s). The write has no timeout: wait for it briefly.
+            dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+            dispatch_async(gamepad_haptics_queue(), ^{
+                for (u64 slot = 0; slot < GAMEPAD_SLOTS; slot++) pad_usb_stop(slot);
+                dispatch_semaphore_signal(stopped);
+            });
+            dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10));
         }
         u64 drained = 0, bumped = 0, res = 0;
         teardown_gpu_state(for_exit ? "process shutdown" : "requested teardown", for_exit, &drained, &bumped, &res);

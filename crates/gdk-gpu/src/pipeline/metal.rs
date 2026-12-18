@@ -43,6 +43,10 @@ pub(crate) struct Raster {
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
     pub(crate) conservative: bool,
+    /// Conservative rasterization asked by opaque scene geometry (several
+    /// colour targets and depth: thin wires and rails); `MACBOX_HIDE_WIRES=1`
+    /// skips its draws ([`scene_conservative`]).
+    pub(crate) scene: bool,
 }
 
 /// Static compute-shader hazard summary computed once at pipeline creation.
@@ -643,6 +647,30 @@ fn write_mask(m: u8) -> u64 {
     u64::from(m & 1) << 3 | u64::from(m & 2) << 1 | u64::from(m & 4) >> 1 | u64::from(m & 8) >> 3
 }
 
+/// Stencil ops a repeated draw can run again without changing the result
+/// (keep, zero, replace with the same reference); increments, decrements
+/// and invert would apply once per replay.
+fn replay_safe_stencil(f: &D3D12_DEPTH_STENCILOP_DESC) -> bool {
+    [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp]
+        .iter()
+        .all(|&op| op == D3D12_STENCIL_OP_KEEP || op == D3D12_STENCIL_OP_ZERO || op == D3D12_STENCIL_OP_REPLACE)
+}
+
+/// Whether a conservative-raster pipeline draws opaque scene geometry: at
+/// least three colour targets and a depth target, no blending, and stencil
+/// off or only replay-safe ([`replay_safe_stencil`]). Drawing such a draw
+/// again only adds coverage.
+fn scene_conservative(g: &GraphicsState, blend: &D3D12_BLEND_DESC, stencil_on: bool) -> bool {
+    let independent = blend.IndependentBlendEnable.as_bool();
+    let d = &g.depth;
+    g.rasterizer.ConservativeRaster.0 != 0
+        && g.targets.NumRenderTargets >= 3
+        && g.depth_format.0 != 0
+        && (!stencil_on || [&d.FrontFace, &d.BackFace].iter().all(|f| replay_safe_stencil(f)))
+        && (0..(g.targets.NumRenderTargets as usize).min(8))
+            .all(|i| !blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool())
+}
+
 /// The targets, blending, depth state and raster state of `g`.
 fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster), &'static str> {
     let mut t = RenderTargets { samples: u64::from(g.samples.Count.max(1)), ..Default::default() };
@@ -704,6 +732,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
         conservative: r.ConservativeRaster.0 != 0,
+        scene: scene_conservative(g, &blend, stencil_on),
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -962,7 +991,8 @@ impl MetalPipeline {
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,
-            raster,
+            // UAV writes (atomics, counters) are not scene geometry.
+            raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
@@ -1041,6 +1071,40 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    /// Opaque conservative-raster geometry drawn to three or more colour
+    /// targets and depth is scene geometry; blending, too few targets, no
+    /// depth, no conservative rasterization or stencil ops that count are not.
+    #[test]
+    fn scene_conservative_pipelines_are_opaque_multi_target_ones() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let scene = |change: &dyn Fn(&mut GraphicsState)| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = 3;
+            for i in 0..3 {
+                g.targets.RTFormats[i] = DXGI_FORMAT(28);
+            }
+            g.depth_format = DXGI_FORMAT(20);
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+            change(&mut g);
+            graphics(&g).unwrap().3.scene
+        };
+        assert!(scene(&|_| {}));
+        assert!(!scene(&|g| g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF), "not conservative");
+        assert!(!scene(&|g| g.targets.NumRenderTargets = 2), "two colour targets");
+        assert!(!scene(&|g| g.depth_format = DXGI_FORMAT(0)), "no depth target");
+        assert!(!scene(&|g| g.blend.RenderTarget[0].BlendEnable = true.into()), "blending");
+        let stencil = |back: D3D12_STENCIL_OP| {
+            move |g: &mut GraphicsState| {
+                g.depth.StencilEnable = true.into();
+                g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+                g.depth.BackFace.StencilPassOp = back;
+            }
+        };
+        assert!(scene(&stencil(D3D12_STENCIL_OP_REPLACE)), "stencil replace is replay-safe");
+        assert!(!scene(&stencil(D3D12_STENCIL_OP_INCR)), "stencil increment is not");
     }
 
     #[test]

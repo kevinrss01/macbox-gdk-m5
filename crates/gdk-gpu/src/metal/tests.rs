@@ -21,6 +21,133 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+/// `Metal::wait` returning `>= serial` is what callers release that
+/// submission's resources on. Command buffers are unretained, so Metal
+/// requires them alive until it has completed the command buffer (its
+/// completion handler, which publishes `COMPLETED`), not only until the GPU
+/// signalled the serial's event. Each round releases its 64 KiB buffer right
+/// after the wait, as callers do; with `MTL_DEBUG_LAYER=1` an early return
+/// also shows as "destroyed while still required to be alive by the command
+/// buffer".
+#[test]
+fn wait_returns_only_once_metal_completed_the_command_buffer() {
+    let Some(m) = bridge("wait_returns_only_once_metal_completed_the_command_buffer") else {
+        return;
+    };
+    const ROUNDS: usize = 256;
+    let mut early = 0usize;
+    let mut micros = Vec::with_capacity(ROUNDS);
+    for round in 0..ROUNDS {
+        let buf = m.new_buffer(65536).expect("buffer");
+        let mut s = Stream::default();
+        s.clear_uav(0, buf.handle, 0, 16 | (2 << 32), 0, [round as u32, 0, 0, 0]);
+        let started = Instant::now();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(
+            m.wait(serial, Duration::from_secs(5)) >= serial,
+            "round {round}: wait timed out"
+        );
+        micros.push(started.elapsed().as_micros() as u64);
+        // The word the completion handlers publish, not `completed()`, which
+        // may also count what a wait saw signalled.
+        if COMPLETED.load(std::sync::atomic::Ordering::Acquire) < serial {
+            early += 1;
+        }
+        m.release(buf.handle);
+    }
+    micros.sort_unstable();
+    let at = |q: usize| micros[(ROUNDS * q / 100).min(ROUNDS - 1)];
+    println!(
+        "wait_returns_only_once_metal_completed_the_command_buffer: {early}/{ROUNDS} waits returned before completion; \
+         submit+wait us p50={} p95={} p99={} max={}",
+        at(50),
+        at(95),
+        at(99),
+        micros[ROUNDS - 1]
+    );
+    assert_eq!(
+        early, 0,
+        "{early} of {ROUNDS} waits returned before Metal completed the command buffer"
+    );
+}
+
+/// The same with several command buffers in flight, each released as soon as
+/// its own `wait` returns. With `MACBOX_METAL_ASYNC_COMPUTE=1` every other
+/// one goes to the compute queue, which does not wait for the direct one, so
+/// the two queues can finish out of order. `behind` is how far the last
+/// serial of a batch was past `COMPLETED` once all were submitted: serials not
+/// yet completed contiguously, not a direct count of active command buffers.
+/// The test fails if it never reaches 2, i.e. if no batch had an earlier
+/// serial still uncompleted once its last command buffer was committed.
+#[test]
+fn waits_on_command_buffers_in_flight_return_only_once_each_completed() {
+    let Some(m) = bridge("waits_on_command_buffers_in_flight_return_only_once_each_completed")
+    else {
+        return;
+    };
+    const BATCHES: usize = 16;
+    const IN_FLIGHT: usize = 8;
+    const LEN: usize = 16 << 20;
+    let mut early = 0usize;
+    let mut most_behind = 0u64;
+    for batch in 0..BATCHES {
+        // Buffers and streams first, so the submissions follow each other
+        // faster than the GPU finishes them.
+        let mut ready = Vec::with_capacity(IN_FLIGHT);
+        for i in 0..IN_FLIGHT {
+            let buf = m.new_buffer(LEN).expect("buffer");
+            let mut s = Stream::default();
+            for pass in 0..16u32 {
+                s.clear_uav(
+                    0,
+                    buf.handle,
+                    0,
+                    (LEN as u64 / 16) | (2 << 32),
+                    0,
+                    [(batch * IN_FLIGHT + i) as u32, pass, 0, 0],
+                );
+            }
+            ready.push((s, buf));
+        }
+        let mut submitted = Vec::with_capacity(IN_FLIGHT);
+        for (i, (mut s, buf)) in ready.into_iter().enumerate() {
+            let serial = m.submit_opts(&mut s, (i & 1) as u64).expect("submit");
+            submitted.push((serial, buf));
+        }
+        let last = submitted[IN_FLIGHT - 1].0;
+        let behind = last
+            - COMPLETED
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(last);
+        most_behind = most_behind.max(behind);
+        for (serial, buf) in submitted {
+            let done = m.wait(serial, Duration::from_secs(5));
+            assert!(
+                done >= serial,
+                "batch {batch}: wait for {serial} returned {done}"
+            );
+            if COMPLETED.load(std::sync::atomic::Ordering::Acquire) < serial {
+                early += 1;
+            }
+            m.release(buf.handle);
+        }
+    }
+    println!(
+        "waits_on_command_buffers_in_flight_return_only_once_each_completed: {early}/{} waits returned before completion; \
+         up to {most_behind} serials not yet completed after a batch's submits; MACBOX_METAL_ASYNC_COMPUTE={}",
+        BATCHES * IN_FLIGHT,
+        std::env::var("MACBOX_METAL_ASYNC_COMPUTE").unwrap_or_default()
+    );
+    assert_eq!(
+        early, 0,
+        "{early} waits returned before Metal completed the command buffer"
+    );
+    assert!(
+        most_behind >= 2,
+        "at most {most_behind} serial not yet completed after a batch's submits: nothing overlapped"
+    );
+}
+
 #[test]
 fn native_rumble_boost_preserves_silence_and_caps_full_strength() {
     assert_eq!(native_rumble_speed(0), 0);
@@ -7103,6 +7230,52 @@ fn the_memory_budget_leaves_out_memory_wrapped_without_a_copy() {
     m.release(own.handle);
     m.release(wrap.handle);
     drop(section);
+}
+
+/// The system repaints a resized window's own surface, which hides the Metal
+/// view put over it, and does not resize that view: the picture was gone
+/// until the title ended.
+#[test]
+fn a_resized_and_repainted_window_still_shows_the_layer() {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{BLACKNESS, GdiFlush, GetDC, PatBlt, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
+    let Some(m) = bridge("a_resized_and_repainted_window_still_shows_the_layer") else {
+        return;
+    };
+    let layer = |hwnd: HWND| {
+        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128], shown: 0 };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Layer, &mut args) };
+        args
+    };
+    let hwnd = crate::host::window(480, 270).expect("a window");
+    // The window reaches the screen on its own thread.
+    let made = (0..40).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        Some(layer(hwnd)).filter(|a| a.ok == 1 && a.shown == 1)
+    });
+    let made = made.expect("a new window shows its layer");
+    for (width, height) in [(960, 640), (560, 400)] {
+        let mut client = RECT::default();
+        // SAFETY: our window, whose thread reads its messages.
+        unsafe {
+            SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            GetClientRect(hwnd, &mut client).unwrap();
+            let dc = GetDC(Some(hwnd));
+            let _ = PatBlt(dc, 0, 0, client.right, client.bottom, BLACKNESS);
+            ReleaseDC(Some(hwnd), dc);
+            let _ = GdiFlush();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let now = layer(hwnd);
+        assert_eq!(now.shown, 1, "{width}x{height}: repainting the window hid the layer");
+        // The client area in the display's pixels, at whatever scale.
+        let scale = now.width as f64 / f64::from(client.right);
+        assert!((1.0 - now.height as f64 / f64::from(client.bottom) / scale).abs() < 0.01, "{width}x{height}: {}x{} drawn for a client area of {client:?}", now.width, now.height);
+        let grew = now.width > made.width;
+        assert_eq!(grew, f64::from(client.right) > 480.0, "the layer kept its first size");
+    }
 }
 
 #[cfg(macbox_dxc_metal)]
