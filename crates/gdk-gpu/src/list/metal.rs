@@ -2149,10 +2149,7 @@ impl Recording {
             match param.kind {
                 ParamKind::Constants { dwords } => {
                     let base = out.len();
-                    let n = dwords as usize;
-                    // Append zeroes for padding and constants with no source.
-                    // Fill the words in place, including the general large-buffer case.
-                    out.resize(base + n * 4, 0);
+                    let values = super::append_constant_words(out, dwords);
                     if binding.user_data.is_some_and(|(at, _)| at == index) {
                         // A view and its offset often share one translation.
                         // Larger tables still cache every distinct mapping in rp_heap.
@@ -2199,11 +2196,14 @@ impl Recording {
                                 Some(place) => self.root_view_value(u.dword, place),
                                 None => self.user_value(compute, u.slot, u.root, u.dword),
                             };
-                            if (u.index as usize) < n {
-                                let Some(val) = value else { return false };
-                                let byte = base + u.index as usize * 4;
-                                out[byte..byte + 4].copy_from_slice(&val.to_le_bytes());
+                            if let Some(v) = values.get_mut(u.index as usize) {
+                                let Some(val) = value else {
+                                    out.truncate(base);
+                                    return false;
+                                };
+                                *v = val.to_le_bytes();
                                 if let Some(address) = root_addr {
+                                    let byte = base + u.index as usize * 4;
                                     if u.dword == gdk_shader::emit::ROOT_VIEW_OFFSET {
                                         arg_fixes.push(ArgFix::WrapOffset { byte, va: address });
                                     } else if u.dword == gdk_shader::emit::ROOT_SRV_VIEW

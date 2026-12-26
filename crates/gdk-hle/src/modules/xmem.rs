@@ -982,7 +982,7 @@ pub(crate) fn unknown_pages(pages: &[usize]) -> usize {
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
-    if pages.is_null() {
+    if pages.is_null() || super::memory_extent::bytes(pages as usize, n, size_of::<usize>()).is_none() {
         return 0;
     }
     let mut physical = physical();
@@ -3186,6 +3186,14 @@ mod tests {
             assert!(map_alias(at as u64, a as u64, 0));
             assert!(map_alias(at as u64, 0, 0));
         }
+
+        // Validate the entire input before retiring any live pages.
+        let impossible = usize::MAX / PAGE + 1;
+        assert!(XMemMapPhysicalPages(a, impossible, std::ptr::null()).is_null());
+        assert!(!map_alias(a as u64, u64::MAX, PAGE as u64));
+        assert!(!map_alias(u64::MAX, 0, PAGE as u64));
+        assert_eq!(XMemFreePhysicalPages(usize::MAX, pages.as_ptr()), 0);
+        assert_eq!(unknown_pages(&pages), 0);
 
         // The view is still the one view it was.
         let view = physical().views.get(&(a as usize)).map(|v| v.0);
