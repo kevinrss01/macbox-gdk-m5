@@ -36,6 +36,7 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualQuery,
 };
 
+use super::zeroed::{Zeroed, zeroed_slots};
 use super::{VIEW_TAG, View, view_at};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
@@ -436,7 +437,8 @@ struct ResolvedCachedView {
     fmip: Option<u32>,
 }
 
-static VIEW_CACHE: [CachePadded<RwLock<Vec<Option<Arc<CachedMetalView>>>>>; VIEW_CACHE_SHARDS] =
+type ViewShard = CachePadded<RwLock<Vec<Option<Arc<CachedMetalView>>>>>;
+static VIEW_CACHE: [ViewShard; VIEW_CACHE_SHARDS] =
     [const { CachePadded::new(RwLock::new(Vec::new())) }; VIEW_CACHE_SHARDS];
 
 /// Sharded cache of resolved inline `View::Placed` texture views keyed by full
@@ -671,10 +673,11 @@ fn resolve_cached_entry(
 }
 
 const LOCAL_VIEW_SLOTS: usize = 4096;
+type LocalViews = Box<[Option<(u64, Arc<CachedMetalView>)>]>;
 thread_local! {
     /// The cached views this thread wrote last, by record key: the shards'
     /// locks and the entries' counts are shared by every recording thread.
-    static LOCAL_VIEWS: std::cell::RefCell<Box<[Option<(u64, Arc<CachedMetalView>)>]>> =
+    static LOCAL_VIEWS: std::cell::RefCell<LocalViews> =
         std::cell::RefCell::new((0..LOCAL_VIEW_SLOTS).map(|_| None).collect());
 }
 
@@ -882,16 +885,9 @@ struct SlotMarks {
     rtas: AtomicU64,
 }
 
-/// Made of atomic words alone, so all zero is a value of it.
-///
-/// # Safety
-/// The type holds nothing but `AtomicU64`s, and padding.
-unsafe trait Zeroed {}
-// SAFETY: as declared above.
-unsafe impl Zeroed for AtomicU64 {}
-// SAFETY: as declared above.
+// SAFETY: all fields are AtomicU64.
 unsafe impl Zeroed for SlotSide {}
-// SAFETY: as declared above.
+// SAFETY: all fields are AtomicU64 with trailing padding.
 unsafe impl Zeroed for SlotMarks {}
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -899,15 +895,6 @@ unsafe impl Zeroed for SlotMarks {}
 unsafe impl Send for MetalHeap {}
 // SAFETY: as above.
 unsafe impl Sync for MetalHeap {}
-
-/// `len` per-slot values, all zero, from memory the system hands out zeroed:
-/// a page takes memory once something touches it. Collected, every word is
-/// written, and a view heap's millions of slots are mostly never used.
-fn zeroed_slots<T: Zeroed>(len: usize) -> Box<[T]> {
-    let slots = Box::<[T]>::new_zeroed_slice(len);
-    // SAFETY: `Zeroed`.
-    unsafe { slots.assume_init() }
-}
 
 impl MetalHeap {
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
@@ -5859,7 +5846,7 @@ mod tests {
             assert_eq!(left.as_ref().map(|l| l.address), changed.map(|o| Arc::as_ptr(&textures[o]) as usize));
             assert!(changed.is_none() || stripe.left(left.as_ref()).is_some(), "what a slot stopped viewing is still held");
             drop(left);
-            assert_eq!(stripe.get(slot).map(|t| Arc::as_ptr(t)), textures.get(choice).map(Arc::as_ptr));
+            assert_eq!(stripe.get(slot).map(Arc::as_ptr), textures.get(choice).map(Arc::as_ptr));
             drop(stripe);
             if step % 97 == 0 || step > 19_990 {
                 for (n, t) in textures.iter().enumerate() {
@@ -6062,7 +6049,7 @@ mod tests {
             let mut desc = [0u32; 16];
             desc[..10].copy_from_slice(&[39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0]);
             let mix = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
-            let a = at + if n % 2 == 0 { mix % 512 * 65536 } else { mix % (bytes as u64 / 256 - 256) * 256 };
+            let a = at + if n.is_multiple_of(2) { mix % 512 * 65536 } else { mix % (bytes as u64 / 256 - 256) * 256 };
             (desc[10], desc[11]) = (a as u32, (a >> 32) as u32);
             let [i, g] = super::super::inline::words(&View::Placed(false, resource, desc), true).unwrap();
             [VIEW_TAG, i, g]

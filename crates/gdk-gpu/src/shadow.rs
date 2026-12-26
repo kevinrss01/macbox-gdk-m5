@@ -2707,7 +2707,7 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
 
 /// The innermost title buffer holding `address`, if one does, and the addresses
 /// `(first, past)` around it with the same answer, until [`lookup_epoch`] changes.
-pub(crate) fn buffer_around(address: u64) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+pub(crate) fn buffer_around(address: u64) -> (Option<Extent>, Option<Extent>) {
     holding(address, 1, true)
 }
 

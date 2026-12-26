@@ -1256,7 +1256,7 @@ extern "system" fn submit(this: QueueRef) {
     };
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len() + l.held.len());
-    let _span = gdk_gpu::feed_span('b', [id as u64, pending as u64, 0]);
+    let _span = gdk_gpu::feed_span('b', [id, pending as u64, 0]);
     tracing::debug!(commands = pending, "dstorage: submit");
     let before = lanes.overtaken[0];
     let reads = lanes.submit(id);
@@ -1285,7 +1285,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
     let _span = gdk_gpu::feed_span(
         'd',
-        [u64::from(request.destination_size), u64::from(request.source_size), u64::from(options)],
+        [u64::from(request.destination_size), u64::from(request.source_size), options],
     );
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(

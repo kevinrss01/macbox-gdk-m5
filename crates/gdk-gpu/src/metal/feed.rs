@@ -386,7 +386,7 @@ fn report_edges(frame: u64) {
 }
 
 fn report(frame: u64) {
-    if frame % REPORT != 0 {
+    if !frame.is_multiple_of(REPORT) {
         return;
     }
     report_parts(frame);

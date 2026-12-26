@@ -26,6 +26,8 @@ pub(crate) mod pool;
 pub(crate) mod reports;
 #[cfg(any(windows, test))]
 pub(crate) mod slots;
+#[cfg(any(windows, test))]
+mod zeroed;
 // mac: views named whole in their records (`MACBOX_VIEW_INLINE`).
 mod inline;
 

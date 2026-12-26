@@ -1676,9 +1676,10 @@ thread_local! {
     static WRAP_CACHE: std::cell::RefCell<WrapCache> = const { std::cell::RefCell::new(WrapCache::new()) };
 }
 
-/// Scoped guard activating the thread-local wrap translation cache (1-entry MRU
-/// + 512-entry 2-way set-associative, validated by frame and by
-/// `descriptor::metal::is_wrap_dead`).
+/// Activate the thread-local wrap translation cache. It uses a single MRU
+/// entry and a 512-entry two-way cache. Both check the frame number and
+/// `descriptor::metal::is_wrap_dead`.
+///
 /// Caller MUST hold `BUILDING.read` for the entire lifetime of this guard
 /// (drop this guard before dropping `BUILDING.read`). Every removal of a wrap or
 /// span marks it dead first, so entries of the others stay valid across guards
@@ -3065,7 +3066,7 @@ static BURIED_PINS: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn pin_shard_of(handle: super::Handle) -> usize {
-    ((handle as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize & (PIN_SHARDS - 1)
+    (handle.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize & (PIN_SHARDS - 1)
 }
 
 /// The state of the objects `handle` shares a lock with.
