@@ -121,6 +121,7 @@ static int mfx4_ensure_compiler(void) API_AVAILABLE(macos(26.0))
 static void mtl4_check_gpu_revoked(NSError *e) API_AVAILABLE(macos(26.0))
 {
     if (!e) return;
+    stop_gpu_submissions();
     if ([e.domain isEqualToString:MTL4CommandQueueErrorDomain]
         && e.code == MTL4CommandQueueErrorAccessRevoked
         && atomic_exchange(&gpu_revoked, 1) == 0) {
@@ -641,6 +642,10 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         int locked = 1;
+        if (reject_after_gpu_error(a)) {
+            pthread_mutex_unlock(&submit_lock);
+            return 0;
+        }
         if (gpu_dead()) {
             u64 dser = ++last_serial;
             last_direct_serial = dser;

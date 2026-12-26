@@ -1,7 +1,29 @@
 # Measuring rendered frames on M5
 
-Use this opt-in profile from the repository root with a local executable outside the checkout.
-The default console is Series X. For the Series S comparison, pass the high preset.
+Use the opt-in profiles from the repository root with a local executable outside the checkout.
+Inspect the resolved Series S settings without starting a session.
+
+```sh
+tools/macos/series-s-m5-native.sh --dry-run "/path/to/app.exe"
+sh tools/macos/tests/series-s-m5-native.sh
+```
+
+The Series S profile selects High, full render scale, uncapped texture dimensions
+and a 1280 × 720 point Retina window. The application controls the actual
+render resolution. A 2× backing surface does not imply 1440p rendering.
+The profile defaults to real frames, hides the HUD and leaves audio and input
+preferences alone. Use `--fps-hud` for an overlay. Set `MACBOX_WINDOW_SECONDARY`
+to an empty value to let the window follow the pointer.
+
+The profile opts into Metal 4 encoding with both synchronization paths,
+late submission, upload assistance and reusable heaps. It clears pipeline
+wait budgets to avoid skipping render passes. The profile is experimental.
+A separate texture transfer and upscaling experiment triggered a GPU recovery.
+That experimental path is excluded. End-to-end GPU validation of this
+revision is still pending. No sustained frame rate is guaranteed.
+
+The existing Series X profile can also select Series S with the high preset
+for a comparison without the submission and upload settings above.
 
 ```sh
 tools/macos/series-x-m5-native.sh "/path/to/app.exe"

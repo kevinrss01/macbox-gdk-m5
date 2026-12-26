@@ -743,6 +743,13 @@ Presses keys automatically at given times after input starts, whether or not the
 - **Notes:** Entries that cannot be parsed are silently left out. Available in every build; in builds with the `diagnostics` Cargo feature the scripted keys are additionally applied to the first connected controller. tools/macos/play-bench.sh removes it from the environment and uses MACBOX_KEYS_FILE instead.
 - **Read in:** `crates/gdk-hle/src/modules/gameinput.rs`
 
+### `MACBOX_KEYS_APPEND`
+
+Only with `MACBOX_KEYS_FILE`. With `1`, extending the script by appending
+more timed entries keeps its start time. A replacement, edit or truncation
+resets it. The optional log reports counts and times for the script alone.
+With the switch unset, file changes always reset the timer as before.
+
 ### `MACBOX_KEYS_FILE`
 
 Presses the keys written in that file, timed from when the file was first read or last changed, so a test driver can send keys to a running title without focusing its window. The file is checked every 100 ms.

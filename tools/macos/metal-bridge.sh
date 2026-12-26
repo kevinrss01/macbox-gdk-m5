@@ -170,6 +170,20 @@ static int residency_flush_removals;
 static _Atomic int gpu_revoked;
 static _Atomic int gpu_stopping;
 static _Atomic int residency_ended;
+// This differs from gpu_stopping: a fault closes admission but is not
+// evidence of completion. In particular it must never retire a live serial.
+static _Atomic int failed_gpu_work;
+static inline int gpu_submission_blocked(void)
+{
+    return atomic_load_explicit(&failed_gpu_work, memory_order_acquire);
+}
+static void stop_gpu_submissions(void)
+{
+    if (!atomic_exchange_explicit(&failed_gpu_work, 1, memory_order_acq_rel)) {
+        fprintf(stderr, "macbox_metal: GPU submissions suspended after command failure\n");
+        fflush(stderr);
+    }
+}
 static os_unfair_lock shared_event_lock = OS_UNFAIR_LOCK_INIT;
 static inline int gpu_dead(void)
 {
@@ -223,6 +237,7 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
 static void install_signal_teardown_once(void);
 static void gpu_error(NSError *e)
 {
+    if (e) stop_gpu_submissions();
     if (e && [e.domain isEqualToString:MTLCommandBufferErrorDomain]
         && e.code == MTLCommandBufferErrorAccessRevoked
         && atomic_exchange(&gpu_revoked, 1) == 0) {
@@ -4617,7 +4632,7 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
-        if (gpu_dead()) { a->ok = 0; return 0; }
+        if (gpu_dead() || gpu_submission_blocked()) { a->ok = 0; return 0; }
         u64 start = now_ns();
         u64 waiting = a->refit >> 1;
         atomic_store(&hud_waiting_pipelines, waiting);

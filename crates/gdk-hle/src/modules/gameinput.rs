@@ -81,8 +81,16 @@ fn parse_script(list: &str) -> Script {
 fn held_at(script: &Script, elapsed: Duration) -> impl Iterator<Item = u8> + '_ {
     script
         .iter()
-        .filter(move |&&(at, _, held)| (at..at + held).contains(&elapsed))
+        .filter(move |&&(at, _, held)| elapsed.checked_sub(at).is_some_and(|age| age < held))
         .map(|&(_, vk, _)| vk)
+}
+
+/// A driver may add a future input while a scripted hold is still running.
+/// Only a strict extension inherits the timeline. Truncation (including a
+/// cleared file), edits and ordinary replacements start a fresh script.
+#[cfg(any(windows, test))]
+fn extends_script(previous: &[(Duration, u8, Duration)], next: &[(Duration, u8, Duration)]) -> bool {
+    !previous.is_empty() && next.len() > previous.len() && next.starts_with(previous)
 }
 
 /// The documented errors.
@@ -2372,6 +2380,8 @@ mod host {
         }
         static PATH: LazyLock<Option<String>> =
             LazyLock::new(|| std::env::var("MACBOX_KEYS_FILE").ok());
+        static APPEND: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("MACBOX_KEYS_APPEND").as_deref() == Ok("1"));
         static STATE: Mutex<Option<FileScript>> = Mutex::new(None);
         let Some(path) = PATH.as_deref() else {
             return Vec::new();
@@ -2384,13 +2394,22 @@ mod host {
             let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             match state.as_mut() {
                 Some(script) if script.modified == modified => script.checked = Instant::now(),
-                _ => {
-                    *state = Some(FileScript {
-                        checked: Instant::now(),
-                        modified,
-                        start: Instant::now(),
-                        keys: parse_script(&std::fs::read_to_string(path).unwrap_or_default()),
-                    });
+                prev => {
+                    let now = Instant::now();
+                    let keys = parse_script(&std::fs::read_to_string(path).unwrap_or_default());
+                    let mut start = now;
+                    if *APPEND {
+                        if let Some(script) = prev.filter(|s| extends_script(&s.keys, &keys)) {
+                            start = script.start;
+                            tracing::info!(
+                                count = keys.len(), elapsed_us = now.duration_since(start).as_micros() as u64,
+                                "input script extended"
+                            );
+                        } else if !keys.is_empty() {
+                            tracing::info!(count = keys.len(), "input script started");
+                        }
+                    }
+                    *state = Some(FileScript { checked: now, modified, start, keys });
                 }
             }
         }
@@ -2451,6 +2470,27 @@ mod tests {
     use crate::HostPolicy;
     use gdk_loader::Provenance;
     use gdk_pe::ImportSymbol;
+
+    #[test]
+    fn extending_a_script_preserves_the_active_hold_and_original_release() {
+        let old = parse_script("0:C:3,3.2:Z:.5");
+        let long = parse_script("0:C:3,3.2:Z:.5,2.1:A:.25");
+        assert!(extends_script(&old, &long));
+        assert!(!extends_script(&long, &old));
+        assert!(!extends_script(&old, &old));
+        assert!(!extends_script(&old, &[]));
+        assert!(!extends_script(&[], &old));
+        assert!(!extends_script(&old, &parse_script("0:C:4,3.2:Z:.5,2.1:A:.25")));
+        let at = |ms| held_at(&long, Duration::from_millis(ms)).collect::<Vec<_>>();
+        assert_eq!(at(2099), b"C");
+        assert_eq!(at(2100), b"CA");
+        assert_eq!(at(2350), b"C");
+        assert!(at(3000).is_empty());
+        assert_eq!(at(3200), b"Z");
+        assert!(at(3700).is_empty());
+        let max = vec![(Duration::from_secs(1), b'C', Duration::MAX)];
+        assert_eq!(held_at(&max, Duration::MAX).next(), Some(b'C'));
+    }
 
     #[test]
     fn scripted_keys_read_commas_new_lines_and_hold_times() {

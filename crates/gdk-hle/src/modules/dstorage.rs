@@ -1307,6 +1307,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
+    if options & MEMORY_SOURCE != 0
+        && super::memory_extent::bytes(request.source as usize, request.source_size as usize, 1).is_none()
+    {
+        return Err(fail(E_INVALIDARG, "invalid source span"));
+    }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
     if options & (ZLIB | BCPACK) == 0 {
@@ -1557,7 +1562,14 @@ fn into_destination(
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    if len > request.destination_size as usize {
+        return Err(E_INVALIDARG);
+    }
+    let fill = |out: &mut [u8]| super::memory_extent::fill(out, len, INVALID_DATA, fill);
     if request.options & PAGE_DESTINATION == 0 {
+        if super::memory_extent::bytes(request.destination as usize, len, 1).is_none() {
+            return Err(E_INVALIDARG);
+        }
         // Perform disk I/O and zlib/BCPack decompression into a pooled user-mode
         // scratch buffer first so `kernel_will_write` (`watch::GUARDS` busy lock)
         // is only held across a microsecond RAM copy rather than slow I/O.
@@ -1579,6 +1591,9 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
+    if super::memory_extent::bytes(request.destination as usize, count, size_of::<usize>()).is_none() {
+        return Err(E_INVALIDARG);
+    }
     // The title's page list, copied: the title may still be filling it
     // (below), so each attempt is judged by the list it wrote through, not
     // by a later read of it.
@@ -1912,6 +1927,22 @@ mod tests {
         assert!(auto_submits(true, 0));
         assert!(auto_submits(true, 2));
         assert!(!auto_submits(true, AUTO_SUBMIT_DISABLED));
+    }
+
+    #[test]
+    fn an_invalid_output_count_is_rejected_before_publication() {
+        let mut target = [0x73u8; 16];
+        let source = [0u8; 8];
+        let r = request(MEMORY_SOURCE, target.as_mut_ptr().cast(), 8, source.as_ptr().cast(), 0, 8);
+        assert_eq!(into_destination(&r, 9, |_| unreachable!()), Err(E_INVALIDARG));
+        assert_eq!(into_destination(&r, 8, |_| Ok(9)), Err(INVALID_DATA));
+        assert_eq!(target, [0x73; 16]);
+        assert_eq!(into_destination(&r, 8, |out| {
+            out[..3].fill(42);
+            Ok(3)
+        }), Ok(()));
+        assert_eq!(&target[..3], &[42; 3]);
+        assert_eq!(&target[3..], &[0x73; 13]);
     }
 
     #[test]
