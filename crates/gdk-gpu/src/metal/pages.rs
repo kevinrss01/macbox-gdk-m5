@@ -308,6 +308,15 @@ fn pages(va: u64, len: u64) -> impl Iterator<Item = (u64, u32)> {
     })
 }
 
+/// A test of deferred residency needs pages that no previous buffer or
+/// long-lived loose window has named. Never clear live coverage for a test.
+#[cfg(test)]
+pub(super) fn unclaimed_for_test(va: u64, len: u64) -> bool {
+    let o = owners();
+    len != 0 && va.saturating_add(len) <= TOP
+        && pages(va, len).all(|(page, _)| !o.covered_at(page << PAGE_SHIFT))
+}
+
 impl Owners {
     fn live(&self) -> impl Iterator<Item = Arc<Table>> + '_ {
         self.tables.iter().filter_map(Weak::upgrade)

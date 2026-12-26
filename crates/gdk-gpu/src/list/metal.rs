@@ -360,6 +360,8 @@ unsafe impl Send for PendingClear {}
 /// One list's recording.
 #[derive(Default)]
 pub(crate) struct Recording {
+    /// This list's recording time (`crate::metal::feed`).
+    feed: crate::metal::feed::ListWork,
     /// Segments closed before the current one (cut at waits), in order.
     done: Vec<Arc<Segment>>,
     current: Segment,
@@ -414,12 +416,11 @@ pub(crate) struct Recording {
     /// True when a barrier that may synchronize indirect argument buffers
     /// (without `BARRIER_NO_INDIRECT_BIT`) was emitted inside the open pass.
     pass_saw_ind_barrier: bool,
-    /// Epoch-validated per-segment wrap & root-view translation caches (cleared
-    /// on segment close or `unmap_epoch` change so every hit is already pinned
-    /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
-    cache_unmap_epoch: u64,
+    /// Per-segment wrap & root-view translation caches (cleared
+    /// on segment close so every hit is already pinned in `self.current.pins`;
+    /// `grow_epoch` clears only `root_entries`, and a wrap that went is not used).
     cache_grow_epoch: u64,
-    caches: Option<Box<RecordingCaches>>,
+    caches: Option<ListCaches>,
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
     wave_plan: bool,
     wave: ComputeWave,
@@ -770,7 +771,12 @@ impl RecWrapEntry {
 
     #[inline]
     fn lookup(&self, stamp: u64, va: u64, end_need: u64) -> Option<crate::metal::memory::Place> {
-        if self.stamp == stamp && va >= self.start && end_need <= self.end {
+        // Wraps go all the time while the title streams, seldom this one.
+        if self.stamp == stamp
+            && va >= self.start
+            && end_need <= self.end
+            && !crate::descriptor::metal::is_wrap_dead(self.base.wrap_id)
+        {
             let d = va - self.start;
             Some(crate::metal::memory::Place {
                 handle: self.base.handle,
@@ -807,6 +813,49 @@ struct RecordingCaches {
     wrap_mru: RecWrapEntry,
     wrap_sets: [[RecWrapEntry; 2]; REC_WRAP_SETS],
     root_entries: [RecRootEntry; REC_ROOT_SLOTS],
+}
+
+/// A list's [`RecordingCaches`], kept for the next list when this one is done with
+/// them: they are 40 KB to fill, and a title records hundreds of lists a frame.
+struct ListCaches(Option<Box<RecordingCaches>>);
+
+static SPARE_CACHES: std::sync::Mutex<Vec<Box<RecordingCaches>>> = std::sync::Mutex::new(Vec::new());
+const SPARE_CACHES_MAX: usize = 64;
+
+impl ListCaches {
+    fn new() -> Self {
+        let spare = SPARE_CACHES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Self(Some(match spare {
+            Some(mut caches) => {
+                // Nothing the last list found holds for this one.
+                caches.clear();
+                caches
+            }
+            None => RecordingCaches::new(),
+        }))
+    }
+}
+
+impl std::ops::Deref for ListCaches {
+    type Target = RecordingCaches;
+    fn deref(&self) -> &RecordingCaches {
+        self.0.as_ref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for ListCaches {
+    fn deref_mut(&mut self) -> &mut RecordingCaches {
+        self.0.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for ListCaches {
+    fn drop(&mut self) {
+        let mut spares = SPARE_CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.len() < SPARE_CACHES_MAX {
+            spares.extend(self.0.take());
+        }
+    }
 }
 
 impl RecordingCaches {
@@ -856,7 +905,7 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
 fn new_recording() -> Recording {
     Recording {
         blend: [1.0; 4],
-        caches: Some(RecordingCaches::new()),
+        caches: Some(ListCaches::new()),
         wave_plan: wave_plan_enabled(),
         ..Default::default()
     }
@@ -864,7 +913,11 @@ fn new_recording() -> Recording {
 
 /// Initializes a Metal recording with an initial pipeline state from `CreateCommandList`.
 pub(super) fn recording_with_pipeline(pipeline: This) -> Recording {
-    Recording { pipeline: pipeline as usize, ..new_recording() }
+    Recording {
+        pipeline: pipeline as usize,
+        feed: crate::metal::feed::ListWork { from: crate::metal::feed::now(), ..Default::default() },
+        ..new_recording()
+    }
 }
 
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
@@ -881,11 +934,19 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
 /// Runs `f` with list `this`'s recording for command methods that may resolve
 /// title memory, pinning wraps directly into the current segment's `Pins`.
 fn with(this: This, f: impl FnOnce(&mut Recording)) {
-    let trace = crate::metal::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
-    record_with_pins(this, f);
-    if let Some((counts, started)) = trace {
-        counts.list(started.elapsed());
+    let traced = crate::metal::feed::on();
+    if !traced && crate::metal::frame_trace::counters().is_none() {
+        return record_with_pins(this, f);
     }
+    let from = crate::metal::feed::cycles();
+    record_with_pins(this, |r| {
+        f(&mut *r);
+        if traced {
+            r.feed.inside += crate::metal::feed::cycles().saturating_sub(from);
+            r.feed.calls += 1;
+        }
+    });
+    crate::metal::frame_trace::note_list(crate::metal::feed::cycles().saturating_sub(from));
 }
 
 fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
@@ -897,13 +958,6 @@ fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
     if r.current.unmap_epoch == 0 {
         r.current.unmap_epoch = unmap_epoch;
         r.current.grow_epoch = grow_epoch;
-        r.cache_unmap_epoch = unmap_epoch;
-        r.cache_grow_epoch = grow_epoch;
-    } else if r.cache_unmap_epoch != unmap_epoch {
-        if let Some(c) = r.caches.as_mut() {
-            c.clear();
-        }
-        r.cache_unmap_epoch = unmap_epoch;
         r.cache_grow_epoch = grow_epoch;
     } else if r.cache_grow_epoch != grow_epoch {
         if let Some(c) = r.caches.as_mut() {
@@ -1022,12 +1076,7 @@ impl Recording {
     }
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
-        let caches = self.caches.get_or_insert_with(RecordingCaches::new);
-        let cur_unmap = crate::metal::memory::unmap_epoch();
-        if self.cache_unmap_epoch != cur_unmap {
-            caches.clear();
-            self.cache_unmap_epoch = cur_unmap;
-        }
+        let caches = self.caches.get_or_insert_with(ListCaches::new);
         let stamp = caches.stamp;
         let set_idx = ((va >> 16) as usize) & (REC_WRAP_SETS - 1);
         if va != 0
@@ -1049,12 +1098,6 @@ impl Recording {
             }
         }
         let (p, is_single) = crate::metal::memory::translate_checked(va, len)?;
-        let post_unmap = crate::metal::memory::unmap_epoch();
-        if self.cache_unmap_epoch != post_unmap {
-            caches.clear();
-            self.cache_unmap_epoch = post_unmap;
-        }
-        let stamp = caches.stamp;
         if is_single && va != 0 && (p.left as u64) >= len && p.offset >= p.wrap_offset && p.gpu >= p.wrap_offset {
             let start = va - p.wrap_offset;
             let end = va + p.left as u64;
@@ -1087,24 +1130,14 @@ impl Recording {
         if va == 0 {
             return None;
         }
-        let caches = self.caches.get_or_insert_with(RecordingCaches::new);
-        let cur_unmap = crate::metal::memory::unmap_epoch();
-        if self.cache_unmap_epoch != cur_unmap {
-            caches.clear();
-            self.cache_unmap_epoch = cur_unmap;
-        }
+        let caches = self.caches.get_or_insert_with(ListCaches::new);
         let stamp = caches.stamp;
         let slot = ((va >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
         let entry = caches.root_entries[slot];
-        if entry.stamp == stamp && entry.va == va {
+        if entry.stamp == stamp && entry.va == va && !crate::descriptor::metal::is_wrap_dead(entry.place.wrap_id) {
             return Some(entry.place);
         }
         let p = crate::metal::memory::translate_root_view(va)?;
-        let post_unmap = crate::metal::memory::unmap_epoch();
-        if self.cache_unmap_epoch != post_unmap {
-            caches.clear();
-            self.cache_unmap_epoch = post_unmap;
-        }
         caches.root_entries[slot] = RecRootEntry { stamp: caches.stamp, va, place: p };
         Some(p)
     }
@@ -1773,7 +1806,11 @@ impl Recording {
         if !self.wave_plan {
             return hflags;
         }
-        self.collect_compute_access(p, indirect_bufs);
+        {
+            let _span = crate::metal::feed::span(crate::metal::feed::Phase::Access);
+            self.collect_compute_access(p, indirect_bufs);
+        }
+        let _span = crate::metal::feed::span(crate::metal::feed::Phase::Barrier);
         let was_active = self.wave.active;
         let conflict = self.wave.conflicts_with(&self.wave.scratch);
         let want = self.wave.pending_barrier_scope | self.wave.deferred_barrier_seen;
@@ -1958,7 +1995,6 @@ impl Recording {
         if let Some(c) = self.caches.as_mut() {
             c.clear();
         }
-        self.cache_unmap_epoch = 0;
         self.cache_grow_epoch = 0;
         self.local_shadow_written_all = false;
         self.local_shadow_written_uav = false;
@@ -2088,6 +2124,9 @@ impl Recording {
         arg_fixes: &mut ArgFixes,
     ) -> bool {
         use crate::metal::stream::ArgFix;
+        use crate::metal::feed::{Phase, span};
+        let _span = span(if compute { Phase::ComputeArguments } else { Phase::DrawArguments });
+        let mut lap = crate::metal::feed::Lap::start();
         out.clear();
         arg_fixes.clear();
         let (shader, visibility) = &p.stages[stage];
@@ -2111,16 +2150,13 @@ impl Recording {
                 ParamKind::Constants { dwords } => {
                     let base = out.len();
                     let n = dwords as usize;
-                    let mut values_stack = [0u32; 64];
-                    let mut values_heap = Vec::new();
-                    let values: &mut [u32] = if n <= values_stack.len() {
-                        &mut values_stack[..n]
-                    } else {
-                        values_heap.resize(n, 0);
-                        &mut values_heap
-                    };
+                    // Append zeroes for padding and constants with no source.
+                    // Fill the words in place, including the general large-buffer case.
+                    out.resize(base + n * 4, 0);
                     if binding.user_data.is_some_and(|(at, _)| at == index) {
-                        let mut rp_stack = [(0u64, None); 16];
+                        // A view and its offset often share one translation.
+                        // Larger tables still cache every distinct mapping in rp_heap.
+                        let mut rp_stack = [(0u64, None); 4];
                         let mut rp_len = 0usize;
                         let mut rp_heap: Vec<(u64, Option<crate::metal::memory::Place>)> = Vec::new();
                         for u in &t.user_data {
@@ -2163,11 +2199,11 @@ impl Recording {
                                 Some(place) => self.root_view_value(u.dword, place),
                                 None => self.user_value(compute, u.slot, u.root, u.dword),
                             };
-                            if let Some(v) = values.get_mut(u.index as usize) {
+                            if (u.index as usize) < n {
                                 let Some(val) = value else { return false };
-                                *v = val;
+                                let byte = base + u.index as usize * 4;
+                                out[byte..byte + 4].copy_from_slice(&val.to_le_bytes());
                                 if let Some(address) = root_addr {
-                                    let byte = base + u.index as usize * 4;
                                     if u.dword == gdk_shader::emit::ROOT_VIEW_OFFSET {
                                         arg_fixes.push(ArgFix::WrapOffset { byte, va: address });
                                     } else if u.dword == gdk_shader::emit::ROOT_SRV_VIEW
@@ -2186,9 +2222,7 @@ impl Recording {
                             }
                         }
                     }
-                    // SAFETY: `values` is a contiguous slice of `u32` on little-endian x86_64.
-                    let raw = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
-                    out.extend_from_slice(raw);
+                    lap.mark(crate::metal::feed::Part::RootConstants);
                 }
                 _ => {
                     let title_slot = binding
@@ -2262,6 +2296,7 @@ impl Recording {
                         arg_fixes.push(ArgFix::Gpu { byte: out.len(), va, len });
                     }
                     out.extend(gpu.to_le_bytes());
+                    lap.mark(crate::metal::feed::Part::RootViews);
                 }
             }
         }
@@ -2274,6 +2309,7 @@ impl Recording {
         // Each table the stage reads: batch-mirror any newly written slots
         // (sharing one `BUILDING` read lock, `WrapCacheGuard`, stripe lock,
         // `VIEWS` read lock, and `USES` update) and record depth-twin uses.
+        lap.mark(crate::metal::feed::Part::Roots);
         let mut last_slot: Option<(u8, u64, u64, u64, u64, &'static crate::descriptor::metal::MetalHeap)> = None;
         let mut dirty_twin: Option<&'static crate::descriptor::metal::MetalHeap> = None;
         let mut dirty_stack = [(0u32, 0u64); 32];
@@ -2313,9 +2349,7 @@ impl Recording {
                             if !dirty_heap.is_empty() {
                                 prev.sync_indices(&mut dirty_heap);
                                 for &(idx, _) in &dirty_heap {
-                                    if let Some(dt) = prev.depth_at(idx) {
-                                        self.pending_twin_uses.push(dt);
-                                    }
+                                    prev.note_depth_at(idx, &mut self.pending_twin_uses);
                                     if let Some(res) = prev.texback_at(idx) {
                                         self.note_texback(res);
                                     }
@@ -2324,9 +2358,7 @@ impl Recording {
                             } else {
                                 prev.sync_indices(&mut dirty_stack[..dirty_len]);
                                 for &(idx, _) in &dirty_stack[..dirty_len] {
-                                    if let Some(dt) = prev.depth_at(idx) {
-                                        self.pending_twin_uses.push(dt);
-                                    }
+                                    prev.note_depth_at(idx, &mut self.pending_twin_uses);
                                     if let Some(res) = prev.texback_at(idx) {
                                         self.note_texback(res);
                                     }
@@ -2345,9 +2377,7 @@ impl Recording {
                             dirty_heap.push((index, at));
                         }
                     } else {
-                        if let Some(dt) = twin.depth_at(index) {
-                            self.pending_twin_uses.push(dt);
-                        }
+                        twin.note_depth_at(index, &mut self.pending_twin_uses);
                         if let Some(res) = twin.texback_at(index) {
                             self.note_texback(res);
                         }
@@ -2355,29 +2385,29 @@ impl Recording {
                 }
             }
         }
+        lap.mark(crate::metal::feed::Part::Tables);
         if let Some(twin) = dirty_twin {
             if !dirty_heap.is_empty() {
                 twin.sync_indices(&mut dirty_heap);
+                lap.skip();
                 for &(idx, _) in &dirty_heap {
-                    if let Some(dt) = twin.depth_at(idx) {
-                        self.pending_twin_uses.push(dt);
-                    }
+                    twin.note_depth_at(idx, &mut self.pending_twin_uses);
                     if let Some(res) = twin.texback_at(idx) {
                         self.note_texback(res);
                     }
                 }
             } else if dirty_len > 0 {
                 twin.sync_indices(&mut dirty_stack[..dirty_len]);
+                lap.skip();
                 for &(idx, _) in &dirty_stack[..dirty_len] {
-                    if let Some(dt) = twin.depth_at(idx) {
-                        self.pending_twin_uses.push(dt);
-                    }
+                    twin.note_depth_at(idx, &mut self.pending_twin_uses);
                     if let Some(res) = twin.texback_at(idx) {
                         self.note_texback(res);
                     }
                 }
             }
         }
+        lap.mark(crate::metal::feed::Part::Uses);
         true
     }
 
@@ -2718,7 +2748,11 @@ impl Recording {
         if p.reads_typed_buffer {
             self.current.reads_typed_buffer = true;
         }
-        if !self.pass() {
+        let passed = {
+            let _span = crate::metal::feed::span(crate::metal::feed::Phase::Pass);
+            self.pass()
+        };
+        if !passed {
             self.stage_args = stages;
             return None;
         }
@@ -2772,6 +2806,7 @@ impl Recording {
                 expanded_slots.push((slot, buf.handle, v.stride));
             }
         }
+        let mut lap = crate::metal::feed::Lap::start();
         let s = &mut self.current.stream;
         let rpipe_handle = lazy_rect_handle.unwrap_or(p.handle);
         if self.pass_rpipe != Some((rpipe_handle, p.depth)) {
@@ -2860,6 +2895,7 @@ impl Recording {
             self.note_shadow_uav_write();
         }
         self.stage_args = stages;
+        lap.mark(crate::metal::feed::Part::State);
         Some(p)
     }
 }
@@ -3000,7 +3036,20 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
-    with_state(this, |r| r.close_with(uploads));
+    let from = crate::metal::feed::cycles();
+    let mut work = crate::metal::feed::ListWork::default();
+    with_state(this, |r| {
+        r.close_with(uploads);
+        work = r.feed;
+    });
+    crate::metal::frame_trace::flush_lists();
+    if crate::metal::feed::on() {
+        work.inside += crate::metal::feed::cycles().saturating_sub(from);
+        crate::metal::feed::flush();
+        // In the performance counter's 100 ns, as the event's own times.
+        let inside = crate::metal::feed::nanoseconds(work.inside) / 100;
+        crate::metal::feed::note('L', work.from, [this as u64, inside, u64::from(work.calls)]);
+    }
     crate::object::S_OK
 }
 
@@ -3031,6 +3080,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    crate::metal::record_first::recording();
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
@@ -3041,6 +3091,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
             stage_args,
             blend: [1.0; 4],
             wave_plan: wave_plan_enabled(),
+            feed: crate::metal::feed::ListWork { from: crate::metal::feed::now(), ..Default::default() },
             ..Default::default()
         };
     });
@@ -3261,6 +3312,7 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
+    let _span = crate::metal::feed::span(crate::metal::feed::Phase::Draw);
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -3297,6 +3349,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
+    let _span = crate::metal::feed::span(crate::metal::feed::Phase::Indexed);
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -3357,6 +3410,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    let _span = crate::metal::feed::span(crate::metal::feed::Phase::Mesh);
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             if !hide_wires(p) {
@@ -3882,6 +3936,7 @@ impl Recording {
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
+    let _span = crate::metal::feed::span(crate::metal::feed::Phase::Dispatch);
     with(this, |r| {
         if held_back(r.pipeline as This) {
             return;
@@ -4916,6 +4971,7 @@ impl Recording {
         use crate::metal::stream::Indirect;
         static WHY_LOG: [AtomicU64; INDIRECT_DROPS] = [const { AtomicU64::new(0) }; INDIRECT_DROPS];
         let topo = self.topology;
+        let mut lap = crate::metal::feed::Lap::start();
         let why = |reason: IndirectDrop| -> bool {
             let idx = reason as usize;
             INDIRECT_WHY[idx].fetch_add(1, Ordering::Relaxed);
@@ -5033,6 +5089,7 @@ impl Recording {
             return true;
         }
         self.prepare_render_indirect();
+        lap.mark(crate::metal::feed::Part::Before);
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass, each
         // record into its own run of the scratch buffer.
@@ -5151,6 +5208,7 @@ impl Recording {
             _ => None,
         };
         let Some(p) = self.bind_draw() else { return true };
+        lap.skip();
         let what = match (kind, geometry, primitive, index) {
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
@@ -5188,12 +5246,14 @@ impl Recording {
         }
         let ind_tag = if kind == 3 { "ind_mesh" } else if kind == 1 { "ind_idx" } else { "ind_gfx" };
         self.snap_after_call(p, ind_tag, u64::from(max));
+        lap.mark(crate::metal::feed::Part::Emit);
         true
     }
 }
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
+    let _span = crate::metal::feed::span(crate::metal::feed::Phase::Indirect);
     with(this, |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {
             DROPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -7027,9 +7087,9 @@ mod tests {
             assert!(crate::metal::texture::follows(&t));
             note_viewed_mip(&t, 0, crate::follow_mip::Path::Srv);
             follow_slot(&t, NONE, 0, fm::pin_src::OTHER);
-            assert!(add_slot(&t));
+            assert!(add_slot(&t, true));
             follow_slot(&t, 0, NONE, fm::pin_src::OTHER);
-            remove_slot(&t);
+            remove_slot(&t, true);
             drop(refresh_untried(1 << 42, &mut crate::metal::Stream::default()));
             assert!(t.skipped_unuploaded(), "left out by the drain");
             assert!(test_hashes(&t).iter().all(|&h| h == 0));

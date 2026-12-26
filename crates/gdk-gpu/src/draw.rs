@@ -4995,6 +4995,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 host: host_shader,
                 used: used_entries,
                 reads_typed_buffer: false,
+                locked_minmax: false,
             },
         );
         let hp = HostPipeline::new(&[shader], None).expect("compute host pipeline");

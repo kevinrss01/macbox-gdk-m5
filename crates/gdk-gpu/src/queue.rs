@@ -1151,6 +1151,55 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// The pages of a page-mapping copy that follow each other at their
+/// destination, held back to be mapped, or unmapped, in one go: a title gives
+/// each its own range, hundreds at a time while it streams, and one page alone
+/// costs the locks and the notices of all of them.
+#[derive(Default)]
+struct Together {
+    /// Where the pages held back go.
+    at: u64,
+    /// What each shows, by its address in the pool.
+    sources: Vec<u64>,
+    /// Or how many bytes to unmap.
+    unmapped: u64,
+}
+
+impl Together {
+    fn end(&self) -> u64 {
+        self.at + self.sources.len() as u64 * PAGE + self.unmapped
+    }
+
+    fn map(&mut self, at: u64, source: u64, by: crate::resource::Mappers) -> bool {
+        let ok = (self.unmapped == 0 && self.end() == at) || self.flush(by);
+        if self.sources.is_empty() {
+            self.at = at;
+        }
+        self.sources.push(source);
+        ok
+    }
+
+    fn unmap(&mut self, at: u64, len: u64, by: crate::resource::Mappers) -> bool {
+        let ok = (self.sources.is_empty() && self.end() == at) || self.flush(by);
+        if self.unmapped == 0 {
+            self.at = at;
+        }
+        self.unmapped += len;
+        ok
+    }
+
+    /// Does what is held back; false if a page failed.
+    fn flush(&mut self, (range, pages): crate::resource::Mappers) -> bool {
+        let unmapped = std::mem::take(&mut self.unmapped);
+        let mut ok = unmapped == 0 || range(self.at, 0, unmapped);
+        if !self.sources.is_empty() {
+            ok &= pages(self.at, &self.sources);
+            self.sources.clear();
+        }
+        ok
+    }
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. a console title streams textures into pool pages
@@ -1178,7 +1227,7 @@ extern "system" fn copy_page_mappings(
             tracing::warn!(flags, "page mappings in 2 MiB pages, mapped as 64 KiB ones")
         });
     }
-    let Some(map) = crate::resource::page_mapper() else {
+    let Some(mappers) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
     if batches.is_null() && count > 0 {
@@ -1214,6 +1263,7 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
+    let mut together = Together::default();
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
@@ -1226,15 +1276,18 @@ extern "system" fn copy_page_mappings(
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
+                0 if inside(r.count) => (0..u64::from(r.count))
+                    .fold(true, |ok, k| ok & together.map(at + k * PAGE, source + k * PAGE, mappers)),
+                1 if inside(1) => (0..u64::from(r.count))
+                    .fold(true, |ok, k| ok & together.map(at + k * PAGE, source, mappers)),
+                2 => len == 0 || together.unmap(at, len, mappers),
                 3 => true,
                 _ => false,
             };
             at += len;
         }
     }
+    ok &= together.flush(mappers);
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1440,5 +1493,65 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+}
+
+#[cfg(test)]
+mod together_tests {
+    use super::{PAGE, Together};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DONE: RefCell<Vec<(u64, Vec<u64>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Notes the call; an unmap of `n` pages as `n` zeros.
+    fn range(to: u64, from: u64, len: u64) -> bool {
+        assert_eq!(from, 0);
+        DONE.with(|d| d.borrow_mut().push((to, vec![0; (len / PAGE) as usize])));
+        true
+    }
+
+    fn pages(to: u64, sources: &[u64]) -> bool {
+        DONE.with(|d| d.borrow_mut().push((to, sources.to_vec())));
+        !sources.contains(&(13 * PAGE))
+    }
+
+    /// Neighbours go together, in order, and a gap or a change between
+    /// mapping and unmapping ends a run.
+    #[test]
+    fn neighbouring_pages_are_mapped_in_one_call() {
+        let by: crate::resource::Mappers = (range, pages);
+        let mut t = Together::default();
+        let p = |k: u64| k * PAGE;
+        let mut ok = true;
+        for (to, from) in [(4, 90), (5, 17), (6, 91), (8, 20)] {
+            ok &= t.map(p(to), p(from), by);
+        }
+        ok &= t.unmap(p(9), 3 * PAGE, by);
+        ok &= t.unmap(p(12), PAGE, by);
+        ok &= t.map(p(13), p(1), by);
+        ok &= t.unmap(p(20), PAGE, by);
+        ok &= t.unmap(p(30), PAGE, by);
+        ok &= t.flush(by);
+        assert!(ok && t.flush(by), "nothing is left to do");
+        let done = DONE.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        let want: [(u64, &[u64]); 6] = [
+            (4, &[90, 17, 91]),
+            (8, &[20]),
+            (9, &[0; 4]),
+            (13, &[1]),
+            (20, &[0]),
+            (30, &[0]),
+        ];
+        let want: Vec<_> = want
+            .iter()
+            .map(|(to, from)| (p(*to), from.iter().map(|&k| p(k)).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(done, want);
+        // A page that fails is told, whenever its run is done.
+        assert!(t.map(p(1), p(13), by));
+        assert!(!t.map(p(3), p(2), by));
+        assert!(t.flush(by));
     }
 }

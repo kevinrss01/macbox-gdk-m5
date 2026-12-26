@@ -333,7 +333,9 @@ static METAL_SYNC_CHANGED_SLOTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static METAL_SYNC_CHANGED_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
-static METAL_SYNC_KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// By thread: every recording thread counts after each batch of slots.
+static METAL_SYNC_KINDS: [crate::fx::CachePadded<[AtomicU64; 6]>; 16] =
+    [const { crate::fx::CachePadded::new([const { AtomicU64::new(0) }; 6]) }; 16];
 #[cfg(windows)]
 static METAL_MISS_REASONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -353,23 +355,11 @@ pub(crate) fn note_metal_sync_detail(scanned: u64, changed: u64, changed_ns: u64
 
 #[cfg(windows)]
 pub(crate) fn note_metal_sync_kinds(clr: u64, cbv: u64, plc: u64, vhit: u64, phit: u64, miss: u64) {
-    if clr > 0 {
-        METAL_SYNC_KINDS[0].fetch_add(clr, Ordering::Relaxed);
-    }
-    if cbv > 0 {
-        METAL_SYNC_KINDS[1].fetch_add(cbv, Ordering::Relaxed);
-    }
-    if plc > 0 {
-        METAL_SYNC_KINDS[2].fetch_add(plc, Ordering::Relaxed);
-    }
-    if vhit > 0 {
-        METAL_SYNC_KINDS[3].fetch_add(vhit, Ordering::Relaxed);
-    }
-    if phit > 0 {
-        METAL_SYNC_KINDS[4].fetch_add(phit, Ordering::Relaxed);
-    }
-    if miss > 0 {
-        METAL_SYNC_KINDS[5].fetch_add(miss, Ordering::Relaxed);
+    let mine = &METAL_SYNC_KINDS[crate::read_mostly::thread_number() % METAL_SYNC_KINDS.len()];
+    for (count, n) in mine.iter().zip([clr, cbv, plc, vhit, phit, miss]) {
+        if n > 0 {
+            count.fetch_add(n, Ordering::Relaxed);
+        }
     }
 }
 
@@ -386,7 +376,7 @@ pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
     let scan_slots = METAL_SYNC_SCAN_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let changed_slots = METAL_SYNC_CHANGED_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let [clr, cbv, plc, vhit, phit, miss] =
-        METAL_SYNC_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
+        std::array::from_fn(|i| METAL_SYNC_KINDS.iter().map(|c| c[i].swap(0, Ordering::Relaxed)).sum::<u64>() as f64 / f);
     let [m_cold, m_tb, m_va, m_unc] =
         METAL_MISS_REASONS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
     format!(

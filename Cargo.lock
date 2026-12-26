@@ -252,6 +252,9 @@ dependencies = [
 [[package]]
 name = "gdk-formats"
 version = "0.1.0"
+dependencies = [
+ "zlib-rs",
+]
 
 [[package]]
 name = "gdk-gpu"

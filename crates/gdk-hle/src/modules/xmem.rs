@@ -1183,6 +1183,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let _span = gdk_gpu::feed_span('m', [n as u64, u64::from(pages.is_null()), 0]);
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
     let mut waited_serial = 0u64;
@@ -1258,7 +1259,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-    let mut batched_aliased: Option<Vec<(usize, Vec<usize>)>> = direct_overwrite.then(Vec::new);
+    let mut batch = direct_overwrite.then(Batch::default);
     let mut i = 0;
     while i < n {
         let Some(first) = physical.pages.get(&pages[i]).cloned() else {
@@ -1266,11 +1267,8 @@ pub extern "system" fn XMemMapPhysicalPages(
             if direct_overwrite {
                 // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
                 unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
-                gdk_gpu::title_memory_remapped(base, n * PAGE);
-                if let Some(aliased) = batched_aliased.as_deref()
-                    && !aliased.is_empty()
-                {
-                    gdk_gpu::title_memory_aliased_many(aliased);
+                if let Some(batch) = &batch {
+                    batch.finish(base, n * PAGE);
                 }
             }
             return std::ptr::null_mut();
@@ -1290,27 +1288,21 @@ pub extern "system" fn XMemMapPhysicalPages(
             base + i * PAGE,
             run * PAGE,
             first,
-            batched_aliased.as_mut(),
+            batch.as_mut(),
         ) {
             if direct_overwrite {
                 // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
                 unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
-                gdk_gpu::title_memory_remapped(base, n * PAGE);
-                if let Some(aliased) = batched_aliased.as_deref()
-                    && !aliased.is_empty()
-                {
-                    gdk_gpu::title_memory_aliased_many(aliased);
+                if let Some(batch) = &batch {
+                    batch.finish(base, n * PAGE);
                 }
             }
             return std::ptr::null_mut();
         }
         i += run;
     }
-    if let Some(aliased) = batched_aliased {
-        gdk_gpu::title_memory_remapped(base, n * PAGE);
-        if !aliased.is_empty() {
-            gdk_gpu::title_memory_aliased_many(&aliased);
-        }
+    if let Some(batch) = batch {
+        batch.finish(base, n * PAGE);
     }
     if let Some(tally) = tally {
         gdk_gpu::physical_pages_changed(tally);
@@ -1328,32 +1320,76 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
-    for i in 0..n {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (address, page) = unsafe {
-            (
-                *addresses.add(i),
-                if pages.is_null() || *pages.add(i) == 0 {
-                    std::ptr::null()
-                } else {
-                    pages.add(i)
-                },
-            )
+    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+    let (addresses, pages) = unsafe {
+        (
+            std::slice::from_raw_parts(addresses, n),
+            (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)),
+        )
+    };
+    let page = |i: usize| pages.map_or(0, |p| p[i]);
+    // Addresses in a row are mapped, or unmapped, in one go: page by page
+    // each takes the locks and gives the notices of all of them.
+    let mut i = 0;
+    while i < n {
+        let (first, clear) = (addresses[i], page(i) == 0);
+        let run = 1
+            + (i + 1..n)
+                .zip(1..TOGETHER)
+                .take_while(|&(j, k)| {
+                    addresses[j] as usize == (first as usize).wrapping_add(k * PAGE)
+                        && (page(j) == 0) == clear
+                })
+                .count();
+        let list = match pages {
+            Some(p) if !clear => p[i..].as_ptr(),
+            _ => std::ptr::null(),
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if XMemMapPhysicalPages(first, run, list).is_null() {
             return 0;
         }
+        i += run;
     }
     1
 }
+
+/// Pages mapped at once at most, so that one call does not keep the others
+/// from [`PHYSICAL`] for long.
+const TOGETHER: usize = 64;
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
 /// copies (`gdk_gpu`, queue `CopyPageMappingsBatchX`): a console
 /// title maps pages into a pool view, then has the GPU map them into its tiled
-/// heap. Page by page; false if a source page is not mapped physical memory.
+/// heap. False if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
+    let from = from as usize;
+    alias(to as usize, from, len as usize, |k| from + k)
+}
+
+/// [`map_alias`] of a page from each of `sources`, to `to` on. A page whose
+/// source shows nothing shows nothing either; false if there is one.
+pub fn map_alias_pages(to: u64, sources: &[u64]) -> bool {
+    let mut ok = true;
+    for (n, sources) in sources.chunks(TOGETHER).enumerate() {
+        let to = to as usize + n * TOGETHER * PAGE;
+        let first = sources[0] as usize;
+        let source = |k: usize| sources[k / PAGE] as usize;
+        if first != 0 && alias(to, first, sources.len() * PAGE, source) {
+            continue;
+        }
+        // One of them failed: which one, and the others all the same.
+        for (k, &source) in sources.iter().enumerate() {
+            ok &= map_alias((to + k * PAGE) as u64, source, PAGE as u64) && source != 0;
+        }
+    }
+    ok
+}
+
+/// Maps at `[to, to + len)` the pages shown where `source` says for each
+/// offset; `from` is the first's, 0 to unmap.
+fn alias(to: usize, from: usize, len: usize, source: impl Fn(usize) -> usize) -> bool {
+    let _span = gdk_gpu::feed_span('A', [(len / PAGE) as u64, u64::from(from == 0), 0]);
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
     let mut waited_serial = 0u64;
@@ -1362,14 +1398,14 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let keys: Vec<(usize, usize)> = if from != 0 && !physical.unmapped_until.is_empty() {
             (0..len)
                 .step_by(PAGE)
-                .filter_map(|k| key_at(&physical, from + k))
+                .filter_map(|k| key_at(&physical, source(k)))
                 .collect()
         } else {
             Vec::new()
         };
         if from != 0
             && (0..len).step_by(PAGE).all(|k| {
-                slice_at(&physical, from + k).is_some_and(|slice| shows(&physical, to + k, &slice))
+                slice_at(&physical, source(k)).is_some_and(|slice| shows(&physical, to + k, &slice))
             })
         {
             clear_unmapped_waits(&mut physical, &keys, waited_serial);
@@ -1403,7 +1439,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
                 0,
             ];
         }
-        let source = |k: usize| key_at(&physical, from + k * PAGE);
+        let source = |k: usize| key_at(&physical, source(k * PAGE));
         gdk_gpu::physical_tally_call(&physical.views, Slice::key, to, n, source)
     });
     let mut source_runs: Vec<(usize, Slice)> = Vec::new();
@@ -1412,7 +1448,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let mut all_valid = true;
         let mut all_metal = in_direct_reservation(to, len);
         for k in (0..len).step_by(PAGE) {
-            let Some(slice) = slice_at(&physical, from + k) else {
+            let Some(slice) = slice_at(&physical, source(k)) else {
                 all_valid = false;
                 all_metal = false;
                 break;
@@ -1438,29 +1474,23 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     }
     unmap(&mut physical, to, len, !direct_overwrite, !direct_overwrite);
     if from != 0 {
-        let mut batched_aliased: Option<Vec<(usize, Vec<usize>)>> = direct_overwrite.then(Vec::new);
+        let mut batch = direct_overwrite.then(Batch::default);
         let mut off = 0;
         for (run_len, slice) in source_runs {
-            if !map_with_batch(&mut physical, to + off, run_len, slice, batched_aliased.as_mut()) {
+            if !map_with_batch(&mut physical, to + off, run_len, slice, batch.as_mut()) {
                 if direct_overwrite {
                     // SAFETY: caller owns direct reservation `[to + off, to + len)`.
                     unsafe { gdk_gpu::metal_detach_view(to + off, len - off) };
-                    gdk_gpu::title_memory_remapped(to, len);
-                    if let Some(aliased) = batched_aliased.as_deref()
-                        && !aliased.is_empty()
-                    {
-                        gdk_gpu::title_memory_aliased_many(aliased);
+                    if let Some(batch) = &batch {
+                        batch.finish(to, len);
                     }
                 }
                 return false;
             }
             off += run_len;
         }
-        if let Some(aliased) = batched_aliased {
-            gdk_gpu::title_memory_remapped(to, len);
-            if !aliased.is_empty() {
-                gdk_gpu::title_memory_aliased_many(&aliased);
-            }
+        if let Some(batch) = batch {
+            batch.finish(to, len);
         }
         if off < len {
             return false;
@@ -1511,15 +1541,38 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     map_with_batch(physical, base, len, slice, None)
 }
 
-/// Maps `slice` over `[base, base + len)`. When `batched_aliased` is `Some`,
-/// defers `title_memory_remapped` and `title_memory_aliased_many` to the
-/// caller so a contiguous multi-run mapping issues one coalesced watch update.
+/// What the GPU side is still to be told of views mapped side by side, so that
+/// a mapping of many runs tells it once ([`Batch::finish`]).
+#[derive(Default)]
+struct Batch {
+    /// The views, with their section and first page.
+    views: Vec<(gdk_gpu::PhysicalSliceAt, usize, usize)>,
+    /// Their pages that show elsewhere too, and where.
+    aliased: Vec<(usize, Vec<usize>)>,
+}
+
+impl Batch {
+    /// Tells of all of `[base, base + len)`, which holds the views. The Metal
+    /// wraps come before the write watch, so that a texture refreshed at the
+    /// same time never takes the new pages for unmapped ones.
+    fn finish(&self, base: usize, len: usize) {
+        gdk_gpu::physical_mapped_metal_many(&self.views);
+        gdk_gpu::title_memory_remapped(base, len);
+        if !self.aliased.is_empty() {
+            gdk_gpu::title_memory_aliased_many(&self.aliased);
+        }
+    }
+}
+
+/// Maps `slice` over `[base, base + len)`. With a `batch`, which only views in a
+/// direct reservation may have, what the GPU side is to know goes there, for
+/// the caller to tell.
 fn map_with_batch(
     physical: &mut Physical,
     base: usize,
     len: usize,
     slice: Slice,
-    mut batched_aliased: Option<&mut Vec<(usize, Vec<usize>)>>,
+    mut batch: Option<&mut Batch>,
 ) -> bool {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
@@ -1614,20 +1667,21 @@ fn map_with_batch(
     // as detached/unwrapped zeros.
     if let Some(metal) = &slice.section.metal {
         let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-        gdk_gpu::physical_mapped_metal(
-            base,
-            len,
-            handle,
-            offset,
-            gpu,
+        let view = (
+            gdk_gpu::PhysicalSliceAt { at: base, len, handle, base_offset: offset, gpu },
             Arc::as_ptr(&slice.section) as usize,
             slice.index,
         );
+        if let Some(batch) = batch.as_deref_mut() {
+            batch.views.push(view);
+        } else {
+            gdk_gpu::physical_mapped_metal(view.0, view.1, view.2);
+        }
     } else {
         gdk_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
-    if batched_aliased.is_none() {
+    if batch.is_none() {
         gdk_gpu::title_memory_remapped(base, len);
     }
     // mac: stage 2's counts of pages at two or more addresses, if kept.
@@ -1644,8 +1698,8 @@ fn map_with_batch(
         let shown = physical.shown.entry(slice.key(k)).or_default();
         if !shown.is_empty() {
             let entry = (base + k * PAGE, shown.clone());
-            if let Some(batch) = batched_aliased.as_deref_mut() {
-                batch.push(entry);
+            if let Some(batch) = batch.as_deref_mut() {
+                batch.aliased.push(entry);
             } else {
                 local_aliased.push(entry);
             }
@@ -1657,7 +1711,7 @@ fn map_with_batch(
         }
     }
     // Pages shown elsewhere already: guarded here too if they are there (batched).
-    if batched_aliased.is_none() && !local_aliased.is_empty() {
+    if batch.is_none() && !local_aliased.is_empty() {
         gdk_gpu::title_memory_aliased_many(&local_aliased);
     }
     if counting {
@@ -1855,6 +1909,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         max_wait_serial = max_wait_serial.max(serial);
     }
     let mut direct_remapped: Vec<(usize, usize)> = Vec::new();
+    let mut direct_gone: Vec<(usize, usize)> = Vec::new();
     for (at, size, slice) in views {
         if let Some(metal) = &slice.section.metal
             && in_direct_reservation(at, size)
@@ -1889,16 +1944,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             if counting {
                 gdk_gpu::physical_shown_changed(twice);
             }
-            if detach {
-                // Detach back to PROT_RW anon pages BEFORE `title_memory_remapped` so
-                // Wine's page-protection table stays in sync with XNU.
-                // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
-                unsafe { gdk_gpu::metal_detach_view(lo, hi - lo) };
-            }
-            if notify_remap && hi > lo {
-                match direct_remapped.last_mut() {
-                    Some((_, last_hi)) if *last_hi == lo => *last_hi = hi,
-                    _ => direct_remapped.push((lo, hi)),
+            let join = |runs: &mut Vec<(usize, usize)>| match runs.last_mut() {
+                Some((_, last_hi)) if *last_hi == lo => *last_hi = hi,
+                _ => runs.push((lo, hi)),
+            };
+            if hi > lo {
+                if detach {
+                    join(&mut direct_gone);
+                }
+                if notify_remap {
+                    join(&mut direct_remapped);
                 }
             }
             // Untouched remnants stay mapped in hardware; restore their metadata only.
@@ -1906,11 +1961,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
                 let left_len = lo - at;
                 let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
                 gdk_gpu::physical_mapped_metal(
-                    at,
-                    left_len,
-                    handle,
-                    offset,
-                    gpu,
+                    gdk_gpu::PhysicalSliceAt { at, len: left_len, handle, base_offset: offset, gpu },
                     Arc::as_ptr(&slice.section) as usize,
                     slice.index,
                 );
@@ -1921,11 +1972,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
                 let right_index = slice.index + (hi - at) / PAGE;
                 let (handle, offset, gpu) = metal.slice(right_index * PAGE);
                 gdk_gpu::physical_mapped_metal(
-                    hi,
-                    right_len,
-                    handle,
-                    offset,
-                    gpu,
+                    gdk_gpu::PhysicalSliceAt { at: hi, len: right_len, handle, base_offset: offset, gpu },
                     Arc::as_ptr(&slice.section) as usize,
                     right_index,
                 );
@@ -2005,6 +2052,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
     }
+    for (lo, hi) in direct_gone {
+        // Detach back to PROT_RW anon pages BEFORE `title_memory_remapped` so
+        // Wine's page-protection table stays in sync with XNU.
+        // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
+        unsafe { gdk_gpu::metal_detach_view(lo, hi - lo) };
+    }
     for (lo, hi) in direct_remapped {
         gdk_gpu::title_memory_remapped(lo, hi - lo);
     }
@@ -2082,6 +2135,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// the allocation before the OS frees or recycles the address range.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    let _span = gdk_gpu::feed_span('f', [size as u64, u64::from(kind), 0]);
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
         if in_direct_reservation(address as usize, size.max(1)) {
             return 1;
@@ -3022,6 +3076,69 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(a, 5, std::ptr::null()), a);
         assert_eq!(mapped(a as usize, 5), 0);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// Scattered pages and page-mapping copies done many at a time leave
+    /// every address as doing them one by one would, with a page that cannot
+    /// be mapped among them too.
+    #[test]
+    fn pages_mapped_together_show_what_one_by_one_would() {
+        const N: usize = 150;
+        let pages = allocate(N);
+        for (k, &p) in pages.iter().enumerate() {
+            assert!(write_physical(&[p], 0, &(k as u32 + 1).to_le_bytes()));
+        }
+        let reserve = || {
+            let kind = MEM_RESERVE | PAGES_64K;
+            XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, kind, 0, PAGE_READWRITE)
+        };
+        let (pool, heap) = (reserve(), reserve());
+        assert!(!pool.is_null() && !heap.is_null());
+        let at = |base: *mut c_void, k: usize| base.wrapping_byte_add(k * PAGE);
+        // What an address shows: the page's number, 0 for none.
+        let shown = |a: *mut c_void| {
+            let slice = slice_at(&physical(), a as usize)?;
+            let page = pages.iter().position(|p| {
+                physical().pages[p].key(0) == slice.key(0)
+            })?;
+            // SAFETY: mapped, as just found.
+            assert_eq!(unsafe { a.cast::<u32>().read() }, page as u32 + 1);
+            Some(page)
+        };
+        // Runs of addresses with gaps, one backwards, pages in any order.
+        let mut addresses: Vec<_> = (0..N).filter(|k| k % 11 != 3).map(|k| at(pool, k)).collect();
+        addresses[100..110].reverse();
+        let list: Vec<usize> = (0..addresses.len()).map(|k| pages[k * 7 % N]).collect();
+        let n = addresses.len();
+        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), n, list.as_ptr()), 1);
+        for (a, p) in addresses.iter().zip(&list) {
+            assert_eq!(shown(*a).map(|k| pages[k]), Some(*p));
+        }
+        assert_eq!(shown(at(pool, 3)), None);
+        // Copies from anywhere in the pool, some of its pages showing none.
+        let sources: Vec<u64> = (0..N).map(|k| at(pool, k * 13 % N) as u64).collect();
+        assert!(!map_alias_pages(heap as u64, &sources), "holes in the pool");
+        for (k, &source) in sources.iter().enumerate() {
+            assert_eq!(shown(at(heap, k)), shown(source as *mut c_void), "page {k}");
+        }
+        let whole: Vec<u64> = addresses.iter().rev().map(|&a| a as u64).collect();
+        assert!(map_alias_pages(heap as u64, &whole));
+        for (k, &source) in whole.iter().enumerate() {
+            assert_eq!(shown(at(heap, k)), shown(source as *mut c_void), "page {k}");
+        }
+        // Page 0 clears, among others that map; no list clears all.
+        let some: Vec<usize> = list.iter().zip(0..).map(|(&p, k)| if k % 5 < 2 { 0 } else { p }).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), n, some.as_ptr()), 1);
+        for (a, p) in addresses.iter().zip(&some) {
+            assert_eq!(shown(*a).map(|k| pages[k]), Some(*p).filter(|&p| p != 0));
+        }
+        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), n, std::ptr::null()), 1);
+        assert!(addresses.iter().all(|&a| shown(a).is_none()));
+        // The copies still show the pages.
+        assert!((0..n).all(|k| shown(at(heap, k)).is_some()));
+        assert!(map_alias(heap as u64, 0, (N * PAGE) as u64));
+        assert!((0..n).all(|k| shown(at(heap, k)).is_none()));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
     #[test]

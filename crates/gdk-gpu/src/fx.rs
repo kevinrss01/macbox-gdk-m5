@@ -12,7 +12,9 @@ pub(crate) struct FxHasher(u64);
 impl Hasher for FxHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // The product leaves its low bits, which pick the bucket, as empty as the
+        // key's (a pointer's are zero): bring the high ones there.
+        self.0.rotate_left(26)
     }
 
     #[inline]

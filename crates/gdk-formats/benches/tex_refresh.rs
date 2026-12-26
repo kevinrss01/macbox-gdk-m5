@@ -24,7 +24,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use gdk_formats::texture::{changed_runs, walk_changed, Desc, Dimension, Layout, Swizzle};
+use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle, changed_runs, walk_changed};
 
 /// One page a submission changes.
 const PAGE: usize = 64 * 1024;

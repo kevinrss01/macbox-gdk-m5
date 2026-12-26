@@ -88,6 +88,7 @@ fn store_shader() -> Arc<Shader> {
             host,
             used: native.used,
             reads_typed_buffer: false,
+            locked_minmax: false,
         })),
         options: None,
         counted: OnceLock::new(),

@@ -725,15 +725,19 @@ pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
 /// Maps the physical pages behind one range of title memory at another,
 /// `(to, from, len)` (`from` 0 unmaps); false on failure.
 pub type PageMapper = fn(u64, u64, u64) -> bool;
-static PAGE_MAPPER: std::sync::OnceLock<PageMapper> = std::sync::OnceLock::new();
+/// Maps at an address on the pages behind each of the given addresses, one
+/// after the other; false if one failed, and that page then shows nothing.
+pub type PagesMapper = fn(u64, &[u64]) -> bool;
+pub(crate) type Mappers = (PageMapper, PagesMapper);
+static PAGE_MAPPER: std::sync::OnceLock<Mappers> = std::sync::OnceLock::new();
 
-/// The runtime's page mapper, for the queues' page-mapping copies (memory
+/// The runtime's page mappers, for the queues' page-mapping copies (memory
 /// is the runtime's, as on the console).
-pub fn use_page_mapper(mapper: PageMapper) {
-    let _ = PAGE_MAPPER.set(mapper);
+pub fn use_page_mapper(range: PageMapper, pages: PagesMapper) {
+    let _ = PAGE_MAPPER.set((range, pages));
 }
 
-pub(crate) fn page_mapper() -> Option<PageMapper> {
+pub(crate) fn page_mapper() -> Option<Mappers> {
     PAGE_MAPPER.get().copied()
 }
 
@@ -2868,6 +2872,8 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
+    let _span = crate::metal::feed::Loading::new('r', [desc.width, u64::from(desc.height), desc.dimension as u64]);
     tracing::debug!(
         address = format_args!("{address:#x}"),
         dimension = desc.dimension,
@@ -3082,6 +3088,8 @@ pub(crate) extern "system" fn create_placed(
     if heap.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
+    let _span = crate::metal::feed::Loading::new('r', [desc.width, u64::from(desc.height), desc.dimension as u64]);
     // SAFETY: the title passes one of our heaps.
     let h = unsafe { &*heap.cast::<Heap>() };
     let fits = footprint(&desc).is_some_and(|info| {

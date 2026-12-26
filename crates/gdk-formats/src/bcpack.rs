@@ -14,6 +14,11 @@
 
 use std::fmt;
 
+#[cfg(target_arch = "x86_64")]
+mod blocks;
+#[cfg(target_arch = "x86_64")]
+mod vector;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -96,7 +101,7 @@ pub struct Tables {
     #[cfg_attr(not(test), allow(dead_code))]
     recip: [[u64; BUCKETS]; MODELS],
     /// The same per model, laid out for the decoder's lanes ([`Row`]).
-    rows: Box<[Row; MODELS]>,
+    rows: Vec<Row>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -109,42 +114,151 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    #[cfg(target_arch = "x86_64")]
+    blocks: blocks::Constants,
 }
 
-/// One model for [`Quick::step`]: the bucket starts to count a slot's
-/// bucket with, and per bucket everything its decode needs, padded to 16 so
-/// a count indexes it without a bounds check.
-#[derive(Clone, Copy)]
+/// One model for the decoder's lanes: where to start looking for a slot's
+/// bucket, and per bucket everything a decode needs. Padded to 16 buckets so
+/// a bucket's number indexes them without a bounds check.
+#[derive(Clone, Copy, Default)]
 #[repr(C, align(64))]
 struct Row {
-    /// Starts of buckets 1-8 (65536 past the model's last).
-    starts: [u32; 8],
+    /// The bucket of the first of every 2^[`WINDOW`] slots, or [`MIXED`] where
+    /// more than one bucket starts further on among them (the few slots of the
+    /// rarest symbols). Slots count from 1 here and in `last` and `steps`.
+    window: Windows,
+    /// Each bucket's last slot.
+    last: [u32; 16],
+    steps: [Step; 16],
     buckets: [Bucket; 16],
-    /// The bucket of the first slot of each 256-slot window.
-    window: [u8; 256],
 }
 
-impl Default for Row {
-    fn default() -> Row {
-        Row {
-            starts: [0; 8],
-            buckets: [Bucket::default(); 16],
-            window: [0; 256],
-        }
+#[derive(Clone, Copy)]
+struct Windows([u8; 1 << (16 - WINDOW)]);
+
+impl Default for Windows {
+    fn default() -> Windows {
+        Windows([0; 1 << (16 - WINDOW)])
     }
 }
 
+/// Small enough that a slot is seldom more than one bucket past its window's
+/// first.
+const WINDOW: u32 = 5;
+/// A bucket no model has.
+const MIXED: u8 = 15;
+
+/// A bucket for decodes in 16 bits: its symbols' first slot, their frequency
+/// f, the reciprocal floor(2^16 / f) (at most 2^16 - 1) and one more than the
+/// first symbol, lowest first. For an offset below 2^16 the reciprocal's
+/// product is less than 1 below the quotient, so offset * reciprocal >> 16 is
+/// the quotient or one less.
+///
+/// Slot 0 belongs to no symbol: slots count from 1, so that symbol 0 starts
+/// at 0 as its bucket does, and slot 0 becomes 65535, past the last bucket's
+/// last. All 0 there, in buckets the model lacks, and where symbol 0 has no
+/// slot.
+type Step = u64;
+
+/// What turns a slot of the bucket, and the state's high half, into a symbol
+/// and the next state.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Bucket {
-    /// ceil(2^32 / freq).
+    /// ceil(2^32 / frequency): offset * recip >> 32 is the exact quotient, as
+    /// offset and frequency are below 2^16.
     recip: u64,
-    start: u32,
+    /// The first symbol << 32, less start * recip.
+    first: u64,
+    /// The symbols' frequency; symbol 0 owns one slot less (slot 0 is unused).
     freq: u32,
-    /// Its first symbol.
-    first: u32,
-    /// 1 for bucket 0, whose symbol owns one slot less (slot 0 is unused).
-    zero: u32,
+    /// The first symbol * freq, less the first symbol's first slot.
+    offset: u32,
+    /// The next bucket's first slot (above every slot after the last).
+    end: u32,
+}
+
+impl Row {
+    /// The model whose `used` buckets start at `start` with symbols of `freq`.
+    fn new(freq: &[u32; BUCKETS], start: &[u32; BUCKETS + 1], used: usize) -> Row {
+        let mut row = Row::default();
+        let bucket = |slot: u32| start[1..used].iter().filter(|&&s| s <= slot).count() as u8;
+        for (window, b) in row.window.0.iter_mut().enumerate() {
+            let first = ((window as u32) << WINDOW) + 1;
+            // Slot 0, last of all, counts as one more bucket's start.
+            let last = first + (1 << WINDOW) - 1;
+            let (head, tail) = (bucket(first), bucket(last) + u8::from(last > 0xffff));
+            *b = if tail - head > 1 { MIXED } else { head };
+        }
+        row.last = [u32::MAX; 16];
+        for bucket in &mut row.buckets {
+            bucket.end = u32::MAX;
+        }
+        for b in 0..used {
+            let recip = (1u64 << 32).div_ceil(u64::from(freq[b]));
+            let first = (1u32 << b) >> 1;
+            let unused = u32::from(b == 0);
+            let own = freq[b] - unused;
+            row.buckets[b] = Bucket {
+                recip,
+                first: (u64::from(first) << 32).wrapping_sub(u64::from(start[b]) * recip),
+                freq: own,
+                offset: (first * own).wrapping_sub(start[b] + unused),
+                end: u32::MAX,
+            };
+            if b + 1 < used {
+                row.buckets[b].end = start[b + 1];
+            }
+            // The last bucket ends at 65536, one past the last slot.
+            row.last[b] = start[b + 1].saturating_sub(2);
+            if own > 0 {
+                row.steps[b] = u64::from((start[b] + unused - 1) as u16)
+                    | u64::from(own) << 16
+                    | u64::from(((1 << 16) / own).min(0xffff)) << 32
+                    | u64::from(first + 1) << 48;
+            }
+        }
+        row
+    }
+
+    /// The bucket of `slot` in `window`, both counted from slot 1, for a decode
+    /// in 16 bits; 0 where [`Row::decode`] has to look.
+    #[inline(always)]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn step(&self, slot: u16, window: u16) -> Step {
+        debug_assert_eq!(slot >> WINDOW, window);
+        // SAFETY: `window` is below the count of windows, and its entry at most
+        // 15; `last` of 15 is the largest, so one bucket further on is still
+        // one of the 16.
+        unsafe {
+            let b = usize::from(*self.window.0.get_unchecked(usize::from(window)));
+            let b = b + usize::from(*self.last.get_unchecked(b) < u32::from(slot));
+            *self.steps.get_unchecked(b)
+        }
+    }
+
+    /// One rANS decode of state `x`: the symbol and the next state.
+    #[inline(always)]
+    fn decode(&self, x: u32) -> (u32, u32) {
+        let slot = x & 0xffff;
+        let mut b = match self.window.0[(slot.saturating_sub(1) >> WINDOW) as usize] {
+            _ if slot == 0 => 0,
+            MIXED => 0,
+            b => usize::from(b),
+        };
+        while self.buckets[b & 15].end <= slot {
+            b += 1;
+        }
+        let k = &self.buckets[b & 15];
+        let sym = (u64::from(slot).wrapping_mul(k.recip).wrapping_add(k.first) >> 32) as u32;
+        let next = (x >> 16)
+            .wrapping_sub(sym)
+            .wrapping_mul(k.freq)
+            .wrapping_add(slot)
+            .wrapping_add(k.offset);
+        (sym, next)
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -185,7 +299,7 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
-        let mut rows = Box::new([Row::default(); MODELS]);
+        let mut rows = Vec::with_capacity(MODELS);
         for m in 0..MODELS {
             for f in &mut freq[m] {
                 *f = u32::from(r.u16());
@@ -209,18 +323,7 @@ impl Tables {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
-            let row = &mut rows[m];
-            row.starts.copy_from_slice(&start[m][1..BUCKETS]);
-            row.window = bucket[m];
-            for b in 0..used {
-                row.buckets[b] = Bucket {
-                    recip: recip[m][b],
-                    start: start[m][b],
-                    freq: freq[m][b],
-                    first: (1u32 << b) >> 1,
-                    zero: u32::from(b == 0),
-                };
-            }
+            rows.push(Row::new(&freq[m], &start[m], used));
         }
         let rank1 = r.bytes();
         let rank3a = r.bytes();
@@ -287,8 +390,16 @@ impl Tables {
                 }
                 (ep, ix)
             })
-            .collect();
+            .collect::<Vec<_>>();
         Ok(Tables {
+            #[cfg(target_arch = "x86_64")]
+            blocks: blocks::Constants::new(
+                [&bc1, &bc3, &bc4, &bc5],
+                [&rank1, &rank3c],
+                [&rank3a, &rank4, &rank5],
+                &ctrl7,
+                &bc7,
+            ),
             freq,
             start,
             bucket,
@@ -316,19 +427,26 @@ impl Tables {
 ///
 /// The lanes are one serial state machine (which lane takes the next byte
 /// depends on every lane's rANS state, so the input cannot be split per lane
-/// without decoding it). They run in chunks of [`CHUNK_BLOCKS`] blocks; on a
-/// large destination a second thread rebuilds and packs each chunk's blocks
-/// while the lanes decode the next one.
+/// without decoding it). They run in chunks of blocks, whose records the
+/// blocks are then rebuilt from. On a large destination a second thread does
+/// that while the lanes decode the next chunk, unless [`blocks`] rebuilds
+/// them, in a fraction of the time the lanes take.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    decode_with(bc, src, dst, tables, dst.len() >= PIPELINE_BYTES)
+    #[cfg(target_arch = "x86_64")]
+    let slow = !blocks::Blocks::has(bc, tables);
+    #[cfg(not(target_arch = "x86_64"))]
+    let slow = true;
+    decode_with(bc, src, dst, tables, slow && dst.len() >= PIPELINE_BYTES)
 }
 
 /// Output size from which [`decode`] rebuilds blocks on a second thread:
 /// below it the thread costs more than it saves.
 pub const PIPELINE_BYTES: usize = 256 << 10;
-/// Blocks per chunk: 128 KiB to 512 KiB of records, which stay in L2 between
-/// the lanes and the rebuild.
+/// Blocks per chunk between two threads: 128 KiB to 512 KiB of records, which
+/// stay in L2 between the lanes and the rebuild.
 const CHUNK_BLOCKS: usize = 1 << 14;
+/// And on one: at most 64 KiB, in L1.
+const SMALL_CHUNK_BLOCKS: usize = 1 << 11;
 /// Chunk buffers in flight between the two threads.
 const CHUNKS_IN_FLIGHT: usize = 3;
 
@@ -353,6 +471,7 @@ fn decode_with(
     let mut rebuild = Rebuild::new(bc, tables);
     let chunk = CHUNK_BLOCKS.min(blocks);
     if !pipelined || blocks <= chunk {
+        let chunk = SMALL_CHUNK_BLOCKS.min(blocks);
         let mut records = vec![0u8; chunk * stride];
         let mut first = 0;
         return run_lanes(
@@ -449,10 +568,21 @@ enum Rebuild<'t> {
     Plain(u8, &'t Tables, Vec<Plain>),
     Bc6(&'t Tables, Vec<(Bc6Ep, Bc6Ix)>),
     Bc7(&'t Tables, Vec<(Bc7Ep, Bc7Ix)>),
+    #[cfg(target_arch = "x86_64")]
+    Blocks(blocks::Blocks<'t>),
 }
 
 impl<'t> Rebuild<'t> {
     fn new(bc: u8, t: &'t Tables) -> Rebuild<'t> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(blocks) = blocks::Blocks::new(bc, t) {
+            return Rebuild::Blocks(blocks);
+        }
+        Rebuild::one_by_one(bc, t)
+    }
+
+    /// Element by element: the formats and machines [`blocks`] leaves out.
+    fn one_by_one(bc: u8, t: &'t Tables) -> Rebuild<'t> {
         match bc {
             6 => Rebuild::Bc6(t, vec![Default::default(); HISTORY]),
             7 => Rebuild::Bc7(t, vec![Default::default(); HISTORY]),
@@ -463,6 +593,8 @@ impl<'t> Rebuild<'t> {
     /// Blocks `first..` from `records` (one per record) into `out`.
     fn run(&mut self, first: usize, records: &[u8], out: &mut [u8]) -> Result<(), Error> {
         match self {
+            #[cfg(target_arch = "x86_64")]
+            Rebuild::Blocks(blocks) => blocks.run(records, out),
             Rebuild::Plain(bc, t, history) => {
                 let t: &Tables = t;
                 let (block, stride) = if *bc == 1 || *bc == 4 {
@@ -754,7 +886,7 @@ impl Quick {
             };
             let left = self.left.wrapping_sub(u32::from(read));
             let latch = if read { 0 } else { self.latch };
-            let (sym, next) = decode_symbol(t, self.model, x);
+            let (sym, next) = t.rows[self.model as usize & (MODELS - 1)].decode(x);
             let decoded = x > LOW;
             let ends = !decoded && left == 0;
             self.x = if decoded {
@@ -807,30 +939,6 @@ impl Quick {
     }
 }
 
-/// One rANS decode of state `x` with `model`: the symbol and the next state.
-#[inline(always)]
-fn decode_symbol(t: &Tables, model: u32, x: u32) -> (u32, u32) {
-    let row = &t.rows[model as usize & (MODELS - 1)];
-    let slot = x & 0xffff;
-    // The bucket: the window table gives the bucket of the slot's 256-slot
-    // window; buckets that start later in the window are stepped over.
-    let mut b = u32::from(row.window[(slot >> 8) as usize]);
-    while b < 8 && row.starts[b as usize & 7] <= slot {
-        b += 1;
-    }
-    let k = &row.buckets[b as usize & 15];
-    // Bucket 0 (symbol 0) is the reciprocal's case too: its offset is below
-    // its frequency, so the quotient is 0; it owns one slot less.
-    let offset = slot.wrapping_sub(k.start);
-    let q = ((u64::from(offset) * k.recip) >> 32) as u32;
-    let f = k.freq.wrapping_sub(k.zero);
-    let rem = offset
-        .wrapping_sub(q.wrapping_mul(k.freq))
-        .wrapping_sub(k.zero);
-    let sym = k.first.wrapping_add(q) & 0xff;
-    (sym, (x >> 16).wrapping_mul(f).wrapping_add(rem))
-}
-
 /// [`lanes`] over the bytes of `src`, `chunk` blocks at a time: each time
 /// `chunk` blocks (or the last few) are decoded, `sink` gets the records
 /// buffer and their block count, and may swap the buffer; it returns false
@@ -846,6 +954,18 @@ fn run_lanes(
     records: &mut Vec<u8>,
     sink: impl FnMut(&mut Vec<u8>, usize) -> Result<bool, Error>,
 ) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sse4.1") {
+        // SAFETY: the CPU has SSE4.1.
+        return unsafe {
+            match (widths.len(), per) {
+                (12, 1) => vector::run::<12, 1>(t, widths, blocks, src, chunk, records, sink),
+                (12, 2) => vector::run::<12, 2>(t, widths, blocks, src, chunk, records, sink),
+                (16, 2) => vector::run::<16, 2>(t, widths, blocks, src, chunk, records, sink),
+                _ => Err(Error("unsupported lane layout")),
+            }
+        };
+    }
     match (widths.len(), per) {
         (12, 1) => fast_lanes::<12, 1>(t, widths, blocks, src, chunk, records, sink),
         (12, 2) => fast_lanes::<12, 2>(t, widths, blocks, src, chunk, records, sink),
@@ -2269,6 +2389,7 @@ mod tests {
                 1,
                 255,
                 257,
+                SMALL_CHUNK_BLOCKS + 1,
                 CHUNK_BLOCKS - 1,
                 CHUNK_BLOCKS + 1,
                 2 * CHUNK_BLOCKS + 300,
@@ -2320,7 +2441,7 @@ mod tests {
         let mut records = vec![0u8; blocks * widths.len() * per];
         let mut next = src.iter().copied();
         lanes(t, widths, per, blocks, |_| next.next(), &mut records)?;
-        Rebuild::new(bc, t).run(0, &records, dst)
+        Rebuild::one_by_one(bc, t).run(0, &records, dst)
     }
 
     /// Best of `runs` timings of `f`, in seconds.

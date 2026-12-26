@@ -606,6 +606,34 @@ fn secondary_monitor() -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO>
     areas.pop().flatten()
 }
 
+/// A scripted, windowed run may share the display with other work. Keep
+/// the same render path and client size without asking for keyboard focus.
+fn scripted_background() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MACBOX_WINDOW_BACKGROUND").as_deref() == Ok("1")
+            && std::env::var_os("MACBOX_KEYS_FILE").is_some_and(|p| !p.is_empty())
+            && std::env::var("MACBOX_HOST_PADS").as_deref() == Ok("0")
+            && !fullscreen_asked()
+    })
+}
+
+fn background_command(command: i32) -> i32 {
+    match command {
+        wm::SW_HIDE | wm::SW_SHOWMINNOACTIVE | wm::SW_SHOWNA => command,
+        wm::SW_MINIMIZE | wm::SW_SHOWMINIMIZED | wm::SW_FORCEMINIMIZE => wm::SW_SHOWMINNOACTIVE,
+        _ => wm::SW_SHOWNOACTIVATE,
+    }
+}
+
+fn place_behind(window: HWND) {
+    // SAFETY: this is our own stand-in. Only its position in the window stack changes.
+    unsafe {
+        wm::SetWindowPos(window, wm::HWND_BOTTOM, 0, 0, 0, 0,
+                         wm::SWP_NOACTIVATE | wm::SWP_NOMOVE | wm::SWP_NOSIZE);
+    }
+}
+
 /// The stand-in window for `stand_in`, on the calling thread.
 fn make_stand_in(
     text: &[u16],
@@ -629,8 +657,9 @@ fn make_stand_in(
             ..std::mem::zeroed()
         };
         wm::RegisterClassExW(&class);
+        let background = scripted_background();
         let window = wm::CreateWindowExW(
-            ex_style,
+            if background { ex_style | wm::WS_EX_NOACTIVATE } else { ex_style },
             CLASS,
             text.as_ptr(),
             style,
@@ -643,6 +672,10 @@ fn make_stand_in(
             instance,
             std::ptr::null(),
         );
+        if !window.is_null() && background {
+            place_behind(window);
+            tracing::info!("scripted window requested without focus");
+        }
         if !window.is_null() && icon != 0 {
             for kind in [wm::ICON_BIG, wm::ICON_SMALL] {
                 wm::SendMessageW(window, wm::WM_SETICON, kind as usize, icon as isize);
@@ -734,9 +767,26 @@ fn stand_in_of(hwnd: HWND) -> HWND {
 pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
     let window = stand_in_of(hwnd);
     let target = if window.is_null() { hwnd } else { window };
+    let background = !window.is_null() && scripted_background();
+    let command = if background { background_command(command) } else { command };
     // SAFETY: the title's window, or our stand-in for it, whose thread
     // always reads its messages, so this never waits long.
-    unsafe { wm::ShowWindow(target, command) }
+    let visible = unsafe { wm::ShowWindow(target, command) };
+    if background && command != wm::SW_HIDE {
+        place_behind(target);
+    }
+    visible
+}
+
+#[test]
+fn background_commands_preserve_hiding_and_avoid_activation() {
+    assert_eq!(background_command(wm::SW_HIDE), wm::SW_HIDE);
+    for cmd in [wm::SW_SHOW, wm::SW_SHOWNORMAL, wm::SW_SHOWMAXIMIZED, wm::SW_RESTORE] {
+        assert_eq!(background_command(cmd), wm::SW_SHOWNOACTIVATE);
+    }
+    for cmd in [wm::SW_MINIMIZE, wm::SW_SHOWMINIMIZED, wm::SW_FORCEMINIMIZE] {
+        assert_eq!(background_command(cmd), wm::SW_SHOWMINNOACTIVE);
+    }
 }
 
 /// Puts our procedure in front of the title's.

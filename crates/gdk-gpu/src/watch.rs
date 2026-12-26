@@ -2750,9 +2750,9 @@ impl Tracked {
         let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(reqs.len());
         let hot_k = hot_open();
         let frame = crate::frame::current();
-        // `whole` is `None` when identical to `pages` (the common full-tracker case),
-        // avoiding a duplicate `Vec<usize>` allocation per request.
-        let mut asked: Vec<(usize, usize, Vec<usize>, Option<Vec<usize>>)> = Vec::with_capacity(reqs.len());
+        use crate::page_batch::Request;
+        let mut batch = Vec::with_capacity(reqs.len());
+        let mut asked = Vec::with_capacity(reqs.len());
         let mut page_reqs: Vec<(usize, usize)> = Vec::new();
         let mut all_hot: Vec<usize> = Vec::new();
         let mut any_whole = false;
@@ -2760,14 +2760,16 @@ impl Tracked {
         for &(t, from, to) in reqs {
             let (from, to) = (from.max(t.start), to.min(t.end));
             if from >= to {
-                asked.push((from, to, Vec::new(), None));
+                asked.push(Request::append::<PAGE>(&mut batch, std::iter::empty(), t.start, t.end, from, to));
                 continue;
             }
-            let pages: Vec<usize> = {
+            let mut request = {
                 let changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-                changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+                let pages = changed.range(from / PAGE..to.div_ceil(PAGE)).copied();
+                Request::append::<PAGE>(&mut batch, pages, t.start, t.end, from, to)
             };
-            crate::hot_pages::taken(from / PAGE, to.div_ceil(PAGE), &pages);
+            let pages = request.pages(&batch);
+            crate::hot_pages::taken(from / PAGE, to.div_ceil(PAGE), pages);
             if let Some(k) = hot_k
                 && t.changed.5 != crate::nmt_pages::Kind::Heap
                 && pages.iter().any(|&p| faulted_recently(p, frame))
@@ -2776,44 +2778,27 @@ impl Tracked {
                     pages.iter().copied().filter(|&p| faulted_recently(p, frame)).collect();
                 all_hot.extend(t.streak_recent_at(&faulted_pages, k, frame));
             }
-            let all_covered = from <= t.start && to >= t.end;
-            let mut whole_opt: Option<Vec<usize>> = if all_covered {
-                None
-            } else {
-                Some(
-                    pages
-                        .iter()
-                        .copied()
-                        .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
-                        .collect(),
-                )
-            };
-            // `MACBOX_NMT_PAGES`, as in `take_split`: pages left unguarded
-            // for this tracker stay in its changed set and are copied again.
+            // The common texture path only borrows a slice. Keep separate
+            // storage for host copies whose guard set may be filtered.
             if t.changed.3 && copies_on {
-                let w = whole_opt.get_or_insert_with(|| pages.clone());
-                t.keep_zero_copy_open(w);
+                let mut whole = request.whole(&batch).to_vec();
+                t.keep_zero_copy_open(&mut whole);
+                request.replace_whole(whole);
             }
-            let has_whole = match &whole_opt {
-                Some(w) => !w.is_empty(),
-                None => !pages.is_empty(),
-            };
-            if has_whole {
-                any_whole = true;
-            }
-            asked.push((from, to, pages, whole_opt));
+            any_whole |= !request.whole(&batch).is_empty();
+            asked.push(request);
         }
         // Check `MACBOX_NMT_PAGES=views` under a single shared `MAP` hold
         // only when at least one page actually exceeds `MANY_VIEWS`.
         if crate::nmt_pages::views() && any_whole && MANY_VIEW_PAGES.load(Ordering::Acquire) > 0 {
             let map = map_read();
             let mut kept_total = 0u64;
-            for (req_idx, (_, _, pages, whole_opt)) in asked.iter_mut().enumerate() {
-                let slice: &[usize] = whole_opt.as_deref().unwrap_or(pages.as_slice());
+            for (req_idx, request) in asked.iter_mut().enumerate() {
+                let slice = request.whole(&batch);
                 if !slice.is_empty() {
                     let (rest, kept) = reqs[req_idx].0.split_many_views(&map, slice);
                     if kept > 0 {
-                        *whole_opt = Some(rest);
+                        request.replace_whole(rest);
                         kept_total += kept;
                     }
                 }
@@ -2826,9 +2811,8 @@ impl Tracked {
             TM_DIAG[0].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let t_srt = timed.then(std::time::Instant::now);
-        for (req_idx, (_, _, pages, whole_opt)) in asked.iter().enumerate() {
-            let slice: &[usize] = whole_opt.as_deref().unwrap_or(pages.as_slice());
-            for &p in slice {
+        for (req_idx, request) in asked.iter().enumerate() {
+            for &p in request.whole(&batch) {
                 page_reqs.push((p, req_idx));
             }
         }
@@ -3265,16 +3249,13 @@ impl Tracked {
         let t_spl = timed.then(std::time::Instant::now);
         unmapped.sort_unstable();
         unmapped.dedup();
-        if unmapped.is_empty() {
-            for (from, to, pages, _) in asked {
-                out.push(split_runs(&pages, from, to, &[]));
+        let mut mine = Vec::new();
+        for request in asked {
+            mine.clear();
+            if !unmapped.is_empty() {
+                mine.extend(request.whole(&batch).iter().copied().filter(|p| unmapped.binary_search(p).is_ok()));
             }
-        } else {
-            for (from, to, pages, whole_opt) in asked {
-                let slice: &[usize] = whole_opt.as_deref().unwrap_or(pages.as_slice());
-                let mine: Vec<usize> = slice.iter().copied().filter(|p| unmapped.binary_search(p).is_ok()).collect();
-                out.push(split_runs(&pages, from, to, &mine));
-            }
+            out.push(split_runs(request.pages(&batch), request.from, request.to, &mine));
         }
         if let Some(t0) = t_spl {
             TM_DIAG[5].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);

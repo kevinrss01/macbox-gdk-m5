@@ -319,6 +319,142 @@ struct CompletionState {
     paid_seq: u64,
 }
 
+/// What the title asked of its queues. Run at once on its own thread, or in
+/// the same order by one worker ([`late`]).
+enum Asked {
+    Execute {
+        queue: usize,
+        /// The lists, for the feed trace.
+        lists: Vec<u64>,
+        /// Theirs at the call: the title may record them again right after it.
+        segments: Vec<SubmittedSegment>,
+        frame: u64,
+    },
+    Signal {
+        queue: usize,
+        fence: usize,
+        value: u64,
+    },
+    Wait {
+        queue: usize,
+        fence: usize,
+        value: u64,
+    },
+    Present {
+        frame: u64,
+        size: Option<(u32, u32)>,
+        texture: Option<Arc<super::texture::MetalTexture>>,
+        overlay: Option<Arc<super::texture::MetalTexture>>,
+    },
+    Ready,
+    Sync(Arc<(Mutex<bool>, Condvar)>),
+}
+
+static ASKED: Mutex<VecDeque<Asked>> = Mutex::new(VecDeque::new());
+static ASKED_CV: Condvar = Condvar::new();
+#[cfg(test)]
+static TEST_LATE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static RUNS_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `MACBOX_METAL_LATE_SUBMIT=1`: a worker mirrors the descriptor heaps, uploads
+/// textures and queues the lists of each `ExecuteCommandLists`, so the title's
+/// thread goes on at once. Signals, waits and presents go through the same queue,
+/// in the order of the calls. What a submission reads must stay as it is until
+/// the GPU has run it, so a title cannot tell.
+fn late() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
+    let started = || {
+        *STARTED.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("macbox metal asked".into())
+                .spawn(|| {
+                    RUNS_ASKED.with(|r| r.set(true));
+                    super::record_first::raise("finishes submissions");
+                    loop {
+                        let mut q = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+                        let job = loop {
+                            match q.pop_front() {
+                                Some(job) => break job,
+                                None => q = ASKED_CV.wait(q).unwrap_or_else(|e| e.into_inner()),
+                            }
+                        };
+                        drop(q);
+                        run_asked(job);
+                    }
+                })
+                .is_ok()
+        })
+    };
+    #[cfg(test)]
+    if TEST_LATE.load(Ordering::Relaxed) {
+        return started();
+    }
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_LATE_SUBMIT").is_ok_and(|v| v.trim() == "1") && started())
+}
+
+fn ask(job: Asked) {
+    if !late() {
+        return run_asked(job);
+    }
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+    ASKED_CV.notify_one();
+}
+
+fn run_asked(job: Asked) {
+    match job {
+        Asked::Execute { queue, lists, segments, frame } => run_execute(queue, &lists, segments, frame),
+        Asked::Signal { queue, fence, value } => {
+            run_signal(queue, fence as This, value);
+            if RUNS_ASKED.with(std::cell::Cell::get) {
+                crate::fence::let_go(fence as This);
+            }
+        }
+        Asked::Wait { queue, fence, value } => {
+            complete();
+            let mut s = state();
+            s.held.push(queue, Item::FenceWait(fence, value));
+            pump(&mut s);
+        }
+        Asked::Present { frame, size, texture, overlay } => {
+            crate::snap::tick_metal_deferred_free(frame);
+            upload_skipped(&texture, &overlay);
+            enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+            if RUNS_ASKED.with(std::cell::Cell::get) && ahead_wanted() {
+                // The title is at the next frame: nothing is asked for a while.
+                let feed = super::feed::now();
+                upload(true, crate::frame::current());
+                super::feed::note('a', feed, [0; 3]);
+            }
+        }
+        Asked::Ready => {
+            complete();
+            pump(&mut state());
+        }
+        Asked::Sync(pair) => {
+            *pair.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            pair.1.notify_all();
+        }
+    }
+}
+
+/// Waits until the worker has run all that was asked so far. Never while
+/// holding a lock it may take.
+fn settle_asked() {
+    if !late() || RUNS_ASKED.with(std::cell::Cell::get) {
+        return;
+    }
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    ask(Asked::Sync(pair.clone()));
+    let mut done = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        done = pair.1.wait(done).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
@@ -377,31 +513,18 @@ pub(crate) fn present(
     texture: Option<Arc<super::texture::MetalTexture>>,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
+    super::feed::present(frame);
+    let feed = super::feed::now();
     crate::snap::poll_trigger(frame);
-    crate::snap::tick_metal_deferred_free(frame);
     let Some(m) = super::metal() else {
+        crate::snap::tick_metal_deferred_free(frame);
         return;
     };
-    // A plane no descriptor names that the drains left out and never uploaded
-    // (`MACBOX_TEX_SKIP_UNNAMED`) is uploaded before it is shown (`forced=present`).
-    let skipped = |t: &Option<Arc<super::texture::MetalTexture>>| t.as_ref().is_some_and(|t| t.skipped_unuploaded());
-    if skipped(&texture) || skipped(&overlay) {
-        let mut uploads = super::Stream::default();
-        let mut staging = Vec::new();
-        for t in [texture.as_ref(), overlay.as_ref()].into_iter().flatten() {
-            if t.skipped_unuploaded() {
-                staging.extend(t.refresh_now(crate::frame::current(), &mut uploads));
-                if !t.skipped_unuploaded() {
-                    crate::follow_mip::forced(crate::follow_mip::Forced::Present);
-                }
-            }
-        }
-        if !uploads.is_empty() {
-            enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
-        }
-    }
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if crate::snap::needs_sync() || needs_refit {
+        settle_asked();
+        crate::snap::tick_metal_deferred_free(frame);
+        upload_skipped(&texture, &overlay);
         flush_submits();
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
@@ -428,7 +551,31 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    super::feed::note('P', feed, [frame, 0, 0]);
+    ask(Asked::Present { frame, size, texture, overlay });
+    upload_ahead();
+}
+
+/// A plane no descriptor names that the drains left out and never uploaded
+/// (`MACBOX_TEX_SKIP_UNNAMED`) is uploaded before it is shown (`forced=present`).
+fn upload_skipped(texture: &Option<Arc<super::texture::MetalTexture>>, overlay: &Option<Arc<super::texture::MetalTexture>>) {
+    let skipped = |t: &Option<Arc<super::texture::MetalTexture>>| t.as_ref().is_some_and(|t| t.skipped_unuploaded());
+    if !skipped(texture) && !skipped(overlay) {
+        return;
+    }
+    let mut uploads = super::Stream::default();
+    let mut staging = Vec::new();
+    for t in [texture.as_ref(), overlay.as_ref()].into_iter().flatten() {
+        if t.skipped_unuploaded() {
+            staging.extend(t.refresh_now(crate::frame::current(), &mut uploads));
+            if !t.skipped_unuploaded() {
+                crate::follow_mip::forced(crate::follow_mip::Forced::Present);
+            }
+        }
+    }
+    if !uploads.is_empty() {
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    }
 }
 
 /// Diagnostic (`MACBOX_METAL_SYNC=1`, off by default): each submission
@@ -454,9 +601,25 @@ fn enqueue_submit(mut job: SubmitJob) -> u64 {
         }
         _ => 0,
     };
+    let (kind, size) = match &job {
+        SubmitJob::Batch { words, owed, .. } => (1, (words.len() as u64) << 16 | (owed.segments.len() as u64).min(0xffff)),
+        SubmitJob::Uploads { stream, .. } => (2, stream.words().len() as u64),
+        SubmitJob::Signal { value, .. } => (3, *value),
+        SubmitJob::Present { frame, .. } => (4, *frame),
+        SubmitJob::Sync(_) => (5, 0),
+    };
     q.push_back(job);
     SUBMIT_CV.notify_one();
+    drop(q);
+    super::feed::note('q', super::feed::now(), [assigned, kind, size]);
     assigned
+}
+
+/// Waits until all submissions the title asked for have been committed to the Metal command queue.
+#[cfg(test)]
+pub(crate) fn flush_all() {
+    settle_asked();
+    flush_submits();
 }
 
 /// Waits until all queued submissions have been committed to the Metal command queue.
@@ -531,10 +694,15 @@ fn complete() -> bool {
         c.paying = true;
         (out, max_seq)
     };
-    let _paying = PayingGuard(max_seq);
-    for owed in finished {
-        pay(owed);
+    let feed = super::feed::now();
+    let count = finished.len() as u64;
+    {
+        let _paying = PayingGuard(max_seq);
+        for owed in finished {
+            pay(owed);
+        }
     }
+    super::feed::note('p', feed, [max_seq, count, 0]);
     true
 }
 
@@ -554,6 +722,43 @@ fn pay(owed: Owed) {
         crate::fence::set(fence as This, value);
     }
     finish_pending(&owed.pending_ids);
+}
+
+/// The words a command buffer after a batch's first may hold before the next of
+/// the title's lists starts another (`MACBOX_METAL_CHUNK_WORDS`). Encoding takes
+/// about 25 ns a word, and the GPU can only start once a buffer is encoded.
+fn next_max_words() -> usize {
+    static WORDS: OnceLock<usize> = OnceLock::new();
+    *WORDS.get_or_init(|| chunk_words(std::env::var("MACBOX_METAL_CHUNK_WORDS").ok().as_deref()))
+}
+
+fn chunk_words(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(160_000, |words| words.clamp(8_000, 1_000_000))
+}
+
+/// `MACBOX_METAL_CHUNK_WORDS`, if it is set to a number.
+fn chosen_chunk() -> Option<usize> {
+    static WORDS: OnceLock<Option<usize>> = OnceLock::new();
+    *WORDS.get_or_init(|| parse_chosen_chunk(std::env::var("MACBOX_METAL_CHUNK_WORDS").ok().as_deref()))
+}
+
+fn parse_chosen_chunk(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok()?;
+    Some(chunk_words(value))
+}
+
+/// The words the submit worker joins into one command buffer, by how many the
+/// GPU has yet to finish. One short of work starts on a quarter of a chunk while
+/// the rest is encoded. One with plenty gets whole chunks, which cost less.
+fn joined_words(chosen: Option<usize>, unfinished: u64) -> usize {
+    let Some(chunk) = chosen else { return MAX_MERGED_WORDS };
+    let words = match unfinished {
+        0 => chunk / 4,
+        1 => chunk / 3,
+        2 => chunk * 2 / 3,
+        _ => chunk,
+    };
+    words.min(MAX_MERGED_WORDS)
 }
 
 /// Runs what may run, queueing ready batches to the async Metal submit worker:
@@ -576,7 +781,7 @@ fn pump(s: &mut State) -> u32 {
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
         // capture a token >= this batch's `seq`.
-        let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let _building = super::memory::BUILDING.read();
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
@@ -733,14 +938,19 @@ fn pump(s: &mut State) -> u32 {
         const FIRST_MAX_SEGS: usize = 24;
         const FIRST_MAX_WORDS: usize = 28_000;
         const NEXT_MAX_SEGS: usize = 128;
-        const NEXT_MAX_WORDS: usize = 160_000;
         let mut chunk: Vec<(SubmittedSegment, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
+        // The worker joins small pieces again as far as the GPU can wait.
+        let piece = chosen_chunk().map(|chunk| chunk / 4);
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
-            let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
+            let (max_segs, max_words) = match piece {
+                Some(words) => (NEXT_MAX_SEGS, words),
+                None if first => (FIRST_MAX_SEGS, FIRST_MAX_WORDS),
+                None => (NEXT_MAX_SEGS, next_max_words()),
+            };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
                 submit_chunk(std::mem::take(&mut chunk), words, is_compute);
                 non_empty = 0;
@@ -820,6 +1030,18 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    let feed = super::feed::now();
+    ask(Asked::Execute {
+        queue: queue as usize,
+        lists: lists.iter().map(|&l| l as u64).collect(),
+        segments: lists.iter().flat_map(|&l| crate::list::metal::segments(l)).collect(),
+        frame: crate::frame::current(),
+    });
+    super::feed::note('X', feed, [lists.len() as u64, 0, 0]);
+}
+
+fn run_execute(queue: usize, lists: &[u64], segments: Vec<SubmittedSegment>, frame: u64) {
+    let feed = super::feed::now();
     let timed = stats_timing_on();
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -837,23 +1059,36 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
     let t1 = timed.then(std::time::Instant::now);
+    super::feed::note('c', feed, [0; 3]);
+    let feed_sync = super::feed::now();
     crate::descriptor::sync_heaps();
+    super::feed::note('h', feed_sync, [0; 3]);
     if let Some(t1) = t1 {
         SYNC_HEAPS_NS.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    upload_viewed();
+    let feed_upload = super::feed::now();
+    upload_viewed(frame);
+    super::feed::note('u', feed_upload, [0; 3]);
     let mut s = state();
-    let mut cadence_frame = None;
-    for &list in lists {
-        for mut segment in crate::list::metal::segments(list) {
-            if segment.stream.has_dispatch_cadence() {
-                segment.cadence_frame = *cadence_frame.get_or_insert_with(crate::frame::current);
-            }
-            let waits = segment.waits.clone();
-            s.held.push(queue as usize, Item::Segment(segment, waits));
+    for mut segment in segments {
+        if segment.stream.has_dispatch_cadence() {
+            segment.cadence_frame = frame;
+        }
+        let waits = segment.waits.clone();
+        if !waits.is_empty() {
+            super::feed::note('w', super::feed::now(), [waits.len() as u64, waits[0].address, 0]);
+        }
+        s.held.push(queue, Item::Segment(segment, waits));
+    }
+    let pieces = pump(&mut s);
+    drop(s);
+    if feed != 0 {
+        let ids = |i: usize| lists.get(i).copied().unwrap_or(0);
+        super::feed::note('E', feed, [lists.len() as u64, ids(0), u64::from(pieces)]);
+        for i in 1..lists.len() {
+            super::feed::note('e', feed, [i as u64, ids(i), 0]);
         }
     }
-    pump(&mut s);
 }
 
 /// CPU time in [`upload_viewed`] (ns).
@@ -905,19 +1140,63 @@ pub(crate) fn take_upload_ns() -> u64 {
     UPLOAD_NS.swap(0, Ordering::Relaxed)
 }
 
+/// Serializes `upload_viewed` so a concurrent `execute` thread waits until
+/// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
+static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+
 /// Once a frame, before the frame's first submission and outside the
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
-/// Serializes `upload_viewed` so a concurrent `execute` thread waits until
-/// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
-static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+fn upload_viewed(frame: u64) {
+    upload(false, frame);
+}
 
-fn upload_viewed() {
+/// With `MACBOX_METAL_UPLOAD_AHEAD=1`, a worker runs a full upload pass as soon
+/// as a frame is queued for presentation, while the title records the next one.
+/// The frame's own pass still runs before its first submission, and has only
+/// what changed since left to upload. Both are queued in order, so the GPU
+/// reads the same textures, and the submitting thread waits less.
+fn ahead_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var("MACBOX_METAL_UPLOAD_AHEAD").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn upload_ahead() {
+    static ASKED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        ahead_wanted()
+            // Its worker does it, behind the present.
+            && !late()
+            && std::thread::Builder::new()
+                .name("macbox metal uploads".into())
+                .spawn(|| {
+                    loop {
+                        let mut asked = ASKED.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*asked {
+                            asked = ASKED.1.wait(asked).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *asked = false;
+                        drop(asked);
+                        let feed = super::feed::now();
+                        upload(true, crate::frame::current());
+                        super::feed::note('a', feed, [0; 3]);
+                    }
+                })
+                .is_ok()
+    });
+    if on {
+        *ASKED.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        ASKED.1.notify_one();
+    }
+}
+
+/// `ahead`: a full pass that does not stand for the frame's own.
+fn upload(ahead: bool, frame: u64) {
     let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let frame = crate::frame::current();
-    let full = {
+    let full = ahead || {
         let mut s = state();
         if s.refreshed == frame {
             false
@@ -934,10 +1213,19 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let (staging, _building) = drain_uploads_into(full, frame, &mut uploads);
-    let elapsed = started.elapsed().as_nanos() as u64;
-    UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
-    if stats_timing_on() {
+    // The trace tells how long submissions waited for uploads.
+    let trace = (full && !ahead).then(super::frame_trace::counters).flatten();
+    let mut phases = trace.map(|_| DrainTiming::new(started));
+    let (staging, building) = drain_uploads_into(full, frame, &mut uploads, &mut phases);
+    let duration = started.elapsed();
+    if let Some(trace) = trace {
+        trace.full_upload(duration);
+    }
+    let elapsed = duration.as_nanos() as u64;
+    if !ahead {
+        UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
+    }
+    if stats_timing_on() && !ahead {
         if full {
             UPLOAD_FULL_NS.fetch_add(elapsed, Ordering::Relaxed);
         } else {
@@ -945,10 +1233,59 @@ fn upload_viewed() {
             UPLOAD_UNTRIED_CALLS.fetch_add(1, Ordering::Relaxed);
         }
     }
-    if uploads.is_empty() {
-        return;
+    if !uploads.is_empty() {
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    drop(building);
+    drop(_guard);
+    if let Some(t) = phases
+        && (t.replayed || duration >= Duration::from_millis(10))
+    {
+        tracing::info!(
+            source_frame = frame,
+            total_us = duration.as_micros() as u64,
+            snapshot_us = t.snapshot,
+            refresh_us = t.refresh,
+            read_us = t.read,
+            validate_us = t.validate,
+            replay_us = t.replay,
+            reread_us = t.reread,
+            emit_us = t.emit,
+            publish_us = t.publish,
+            pinned = t.pinned,
+            replayed = u8::from(t.replayed),
+            staged = u8::from(super::texture::stage_viewed()),
+            "metal upload phases"
+        );
+    }
+}
+
+// One writer per drain. Report after releasing both locks so logging cannot
+// extend the protected section. source_frame is sampled before the drain.
+#[derive(Default)]
+struct DrainTiming {
+    last: Option<Instant>,
+    snapshot: u64,
+    refresh: u64,
+    read: u64,
+    validate: u64,
+    replay: u64,
+    reread: u64,
+    emit: u64,
+    publish: u64,
+    pinned: usize,
+    replayed: bool,
+}
+
+impl DrainTiming {
+    fn new(start: Instant) -> Self {
+        Self { last: Some(start), ..Self::default() }
+    }
+
+    fn lap(&mut self) -> u64 {
+        let now = Instant::now();
+        self.last.replace(now).map_or(0, |last| now.duration_since(last).as_micros() as u64)
+    }
 }
 
 /// The drain's uploads and late descriptor entries for frame `frame` (`full`:
@@ -965,13 +1302,17 @@ fn drain_uploads_into(
     full: bool,
     frame: u64,
     uploads: &mut super::Stream,
-) -> (Vec<super::texture::Staging>, std::sync::RwLockReadGuard<'static, ()>) {
+    phases: &mut Option<DrainTiming>,
+) -> (Vec<super::texture::Staging>, crate::read_mostly::ReadGuard<'static, ()>) {
     // Snapshot `LATE` *before* draining `UNTRIED` / `VIEWED`: writers always
     // push `UNTRIED` before `LATE`, so taking `LATE` first guarantees no
     // descriptor written mid-detile is ever published to the live GPU heap
     // before its texture upload is emitted in the same stream.
     let skip_on = crate::follow_mip::skip_on();
     let late = crate::descriptor::metal::take_late_entries();
+    if let Some(t) = phases {
+        t.snapshot = t.lap();
+    }
     let mut prepared = if full {
         super::texture::refresh_viewed_prepared(frame)
     } else {
@@ -987,42 +1328,67 @@ fn drain_uploads_into(
     // single `BUILDING.read` guard before emitting commands and calling
     // `enqueue_submit`; on the rare concurrent-unmap race, drop `BUILDING.read`,
     // re-upload only the affected zero-copy textures via staging, and re-acquire.
-    let mut staging;
-    let building = {
-        let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-        if prepared.zc_pins_valid() {
-            staging = prepared.emit_all(uploads);
-            guard
-        } else {
-            drop(guard);
-            prepared.fallback_zero_copy_to_staged();
-            let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-            staging = prepared.emit_all(uploads);
-            guard
+    if let Some(t) = phases {
+        t.refresh = t.lap();
+        t.pinned = prepared.pinned_textures();
+    }
+    let mut building = super::memory::BUILDING.read();
+    if let Some(t) = phases {
+        t.read = t.lap();
+    }
+    let valid = prepared.zc_pins_valid();
+    if let Some(t) = phases {
+        t.validate = t.lap();
+    }
+    if !valid {
+        drop(building);
+        prepared.fallback_zero_copy_to_staged();
+        if let Some(t) = phases {
+            t.replayed = true;
+            t.replay = t.lap();
         }
-    };
+        building = super::memory::BUILDING.read();
+        if let Some(t) = phases {
+            t.reread = t.lap();
+        }
+    }
+    let mut staging = prepared.emit_all(uploads);
+    if let Some(t) = phases {
+        t.emit = t.lap();
+    }
     if skip_on {
         staging.extend(crate::descriptor::metal::take_late_skipping(late, uploads));
     } else {
         staging.extend(crate::descriptor::metal::publish_late_entries(late, uploads));
+    }
+    if let Some(t) = phases {
+        t.publish = t.lap();
     }
     (staging, building)
 }
 
 #[cfg(test)]
 pub(crate) fn drain_uploads(full: bool, frame: u64, uploads: &mut super::Stream) -> Vec<super::texture::Staging> {
-    drain_uploads_into(full, frame, uploads).0
+    drain_uploads_into(full, frame, uploads, &mut None).0
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
 /// submitted has run.
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
     workers();
+    if late() {
+        // Until the worker has passed it on.
+        crate::fence::keep(fence);
+    }
+    ask(Asked::Signal { queue: queue as usize, fence: fence as usize, value });
+}
+
+fn run_signal(queue: usize, fence: This, value: u64) {
     complete();
     let mut s = state();
-    if s.held.holds_work(queue as usize) {
+    if s.held.holds_work(queue) {
         crate::fence::keep(fence);
-        s.held.push(queue as usize, Item::Signal(fence as usize, value));
+        s.held.push(queue, Item::Signal(fence as usize, value));
         pump(&mut s);
     } else {
         let pending_id = record_pending(Vec::new(), Vec::new(), vec![(fence as usize, value)], 0);
@@ -1035,17 +1401,13 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     if crate::fence::value(fence) >= value {
         return;
     }
-    complete();
-    let mut s = state();
-    s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
-    pump(&mut s);
+    super::feed::note('W', super::feed::now(), [fence as u64, value, 0]);
+    ask(Asked::Wait { queue: queue as usize, fence: fence as usize, value });
 }
 
 /// Runs what may run now (PresentX, a fence's CPU Signal).
 pub(crate) fn run_ready() {
-    complete();
-    let mut s = state();
-    pump(&mut s);
+    ask(Asked::Ready);
 }
 
 /// [`run_ready`]'s pump unless another thread is at it (a title polling a fence).
@@ -1264,6 +1626,7 @@ fn workers() {
         };
         let _ = std::thread::Builder::new().name("macbox metal submit".into()).spawn(move || {
             let Some(m) = super::metal() else { return };
+            super::record_first::raise("hands lists to the GPU");
             let mut last_submitted = 0;
             loop {
                 if observe {
@@ -1312,8 +1675,16 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed, is_compute } = job
                         && !words.is_empty()
                     {
-                        while words.len() < MAX_MERGED_WORDS {
+                        let unfinished = last_submitted.saturating_sub(m.completed());
+                        let most = joined_words(chosen_chunk(), unfinished);
+                        // Nothing to gain from waiting for more when the GPU
+                        // runs out of work meanwhile.
+                        let may_wait = chosen_chunk().is_none() || unfinished > 1;
+                        while words.len() < most {
                             if q.is_empty() {
+                                if !may_wait {
+                                    break;
+                                }
                                 let remaining = deadline.saturating_duration_since(Instant::now());
                                 let Some(wait) = coalesce_wait(q.front(), (m.completed(), last_submitted), synchronous, remaining) else {
                                     break;
@@ -1326,7 +1697,7 @@ fn workers() {
                             match q.front() {
                                 Some(SubmitJob::Batch { words: next, is_compute: next_c, .. })
                                     if *next_c == is_compute && !next.is_empty()
-                                        && words.len().saturating_add(next.len()).saturating_add(1) <= MAX_MERGED_WORDS =>
+                                        && words.len().saturating_add(next.len()).saturating_add(1) <= most =>
                                 {
                                     let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed, .. }) =
                                         q.pop_front() else { unreachable!() };
@@ -1339,7 +1710,7 @@ fn workers() {
                                 // Uploads run on the graphics queue, not an independent
                                 // compute queue. Appending a blit keeps its ordering fence.
                                 Some(SubmitJob::Uploads { stream, .. })
-                                    if !is_compute && words.len().saturating_add(stream.words().len()) <= MAX_MERGED_WORDS =>
+                                    if !is_compute && words.len().saturating_add(stream.words().len()) <= most =>
                                 {
                                     let Some(SubmitJob::Uploads { seq: up_seq, mut stream, staging }) = q.pop_front() else {
                                         unreachable!()
@@ -1392,7 +1763,10 @@ fn workers() {
                             continue;
                         }
                         let trace = super::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
+                        let feed = super::feed::now();
+                        super::feed::count_edges(&words);
                         let res = m.submit_words_opts_detailed(&words, u64::from(is_compute));
+                        super::feed::note('s', feed, [seq, *res.as_ref().unwrap_or(&0), words.len() as u64]);
                         if let Some((counts, started)) = trace {
                             counts.submit(started.elapsed());
                         }
@@ -1427,7 +1801,9 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
+                        let feed = super::feed::now();
                         let res = m.submit_opts_detailed(&mut stream, 2);
+                        super::feed::note('s', feed, [seq, *res.as_ref().unwrap_or(&0), 0]);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -1562,6 +1938,18 @@ fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, paying: bool, completed: u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_holds_what_is_asked_within_reason() {
+        assert_eq!([None, Some(""), Some("x")].map(chunk_words), [160_000; 3]);
+        assert_eq!([Some("36000"), Some("0"), Some("99999999")].map(chunk_words), [36_000, 8_000, 1_000_000]);
+        assert_eq!([None, Some(""), Some("x")].map(parse_chosen_chunk), [None; 3]);
+        assert_eq!(parse_chosen_chunk(Some(" 36000 ")), Some(36_000));
+        // Without the switch waiting batches are joined as ever.
+        assert_eq!([0, 1, 9].map(|n| joined_words(None, n)), [MAX_MERGED_WORDS; 3]);
+        assert_eq!([0, 1, 2, 3, 9].map(|n| joined_words(Some(36_000), n)), [9_000, 12_000, 24_000, 36_000, 36_000]);
+        assert_eq!(joined_words(Some(1_000_000), 3), MAX_MERGED_WORDS);
+    }
 
     #[test]
     fn empty_segment_carries_barrier_to_next_non_empty_segment() {
@@ -1776,23 +2164,141 @@ mod tests {
         let stop_r = stop.clone();
         let writer = std::thread::spawn(move || {
             while !stop_w.load(Ordering::Relaxed) {
-                let _w = super::super::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+                let _w = super::super::memory::BUILDING.write();
                 std::hint::spin_loop();
             }
         });
         let rayon_readers = std::thread::spawn(move || {
             while !stop_r.load(Ordering::Relaxed) {
                 (0..16usize).into_par_iter().for_each(|_| {
-                    let _r = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                    let _r = super::super::memory::BUILDING.read();
                 });
             }
         });
         for _ in 0..128 {
             state().refreshed = u64::MAX;
-            upload_viewed();
+            upload_viewed(crate::frame::current());
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().expect("writer thread");
         rayon_readers.join().expect("rayon reader thread");
+    }
+
+    /// The title's calls go through the worker until this is dropped.
+    struct Late;
+
+    impl Late {
+        fn on() -> Self {
+            TEST_LATE.store(true, Ordering::Relaxed);
+            assert!(late(), "no worker");
+            Self
+        }
+    }
+
+    impl Drop for Late {
+        fn drop(&mut self) {
+            settle_asked();
+            TEST_LATE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn writes(at: u64, value: u64, waits: Vec<crate::hold::ValueWait>) -> SubmittedSegment {
+        let mut segment = crate::list::metal::Segment::default();
+        segment.stream.barrier();
+        segment.waits = waits;
+        segment.after.push((at, Written::Value(value), 8));
+        SubmittedSegment::new(Arc::new(segment))
+    }
+
+    fn new_fence() -> This {
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), crate::object::S_OK);
+        fence
+    }
+
+    fn soon(what: &str, met: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !met() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    #[test]
+    fn late_submissions_return_at_once_and_keep_the_order_of_the_calls() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED late_submissions_return_at_once_and_keep_the_order_of_the_calls: requires macOS Metal");
+            return;
+        }
+        let _late = Late::on();
+        workers();
+        let words: &'static [AtomicU64; 2] = Box::leak(Box::new([AtomicU64::new(0), AtomicU64::new(0)]));
+        let at = words[0].as_ptr() as u64;
+        let queue = at as usize;
+        let fence = new_fence();
+        let run = |value: u64| {
+            let segments = vec![writes(at, value, Vec::new())];
+            ask(Asked::Execute { queue, lists: vec![0], segments, frame: crate::frame::current() });
+        };
+        // While the worker cannot pass a submission on, the title goes on.
+        let busy = state();
+        run(1);
+        signal(queue as This, fence, 1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((words[0].load(Ordering::Acquire), crate::fence::value(fence)), (0, 0));
+        drop(busy);
+        soon("the first submission never ran", || crate::fence::value(fence) == 1);
+        // A fence never says more than the work before it has written.
+        for value in 2..=200 {
+            run(value);
+            signal(queue as This, fence, value);
+            let said = crate::fence::value(fence);
+            let wrote = words[0].load(Ordering::Acquire);
+            assert!(wrote >= said, "the fence says {said}, the work before it wrote {wrote}");
+        }
+        flush_all();
+        soon("the last signal never came", || crate::fence::value(fence) == 200);
+        assert_eq!(words[0].load(Ordering::Acquire), 200);
+        // Work behind a fence wait stays behind it, and a CPU Signal lets it go.
+        wait(queue as This, fence, 201);
+        run(201);
+        settle_asked();
+        assert!(holds(queue), "nothing held behind the fence wait");
+        crate::fence::set(fence, 201);
+        run_ready();
+        soon("the CPU Signal left the work held", || words[0].load(Ordering::Acquire) == 201);
+        flush_all();
+        super::super::memory::wait_for_gpu();
+        crate::fence::let_go(fence);
+    }
+
+    #[test]
+    fn late_work_waited_for_from_the_worker_itself_does_not_hang() {
+        let _late = Late::on();
+        std::thread::spawn(|| {
+            RUNS_ASKED.with(|r| r.set(true));
+            settle_asked();
+        })
+        .join()
+        .expect("settled");
+        settle_asked();
+        assert!(ASKED.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pass_ahead_of_the_submission_leaves_the_frame_its_own() {
+        let frame = crate::frame::current();
+        state().refreshed = frame.wrapping_sub(1);
+        upload(true, crate::frame::current());
+        assert_eq!(state().refreshed, frame.wrapping_sub(1), "the frame's first submission still refreshes");
+        upload_viewed(crate::frame::current());
+        assert_eq!(state().refreshed, frame);
+        // From two threads, as at a present: neither waits for the other for good.
+        let ahead = std::thread::spawn(|| (0..64).for_each(|_| upload(true, crate::frame::current())));
+        for _ in 0..64 {
+            state().refreshed = u64::MAX;
+            upload_viewed(crate::frame::current());
+        }
+        ahead.join().expect("the pass ahead");
     }
 }

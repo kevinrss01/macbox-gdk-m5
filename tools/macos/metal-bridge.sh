@@ -344,6 +344,7 @@ static int prewarm_all_mode(void)
 }
 
 static int mtl4_cmd_enabled(void);
+static int mtl4_cmd_active(void);
 
 #include "mtl4_pipeline.h"
 
@@ -1908,6 +1909,7 @@ static void mfx_fg_init(void);
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks, host_flags; char cache[1024]; char name[64]; char err[128]; u64 archive_write; u64 gpu_family; };
+static void keep_rosetta_tables_once(void);
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1923,6 +1925,7 @@ static NTSTATUS init(void *p)
         //   bit 2: force MACBOX_METAL_MTL4_COMPILER=1
         //   bit 3: unset MACBOX_METAL_MTL4_COMPILER / MACBOX_METAL4_CMD / prewarm overrides
         //   bit 4: point MACBOX_MSC_LIB at a nonexistent path (prove IR fallback hit)
+        //   bit 5: select Metal 4 commands in a test child created by Wine
         archive_fail_next_save = (a->test_hooks & 1) != 0;
         if (a->test_hooks & 8) {
             unsetenv("MACBOX_METAL_MTL4_COMPILER");
@@ -1933,6 +1936,7 @@ static NTSTATUS init(void *p)
         if (a->test_hooks & 2) setenv("MACBOX_METAL_MTL4_COMPILER", "0", 1);
         if (a->test_hooks & 4) setenv("MACBOX_METAL_MTL4_COMPILER", "1", 1);
         if (a->test_hooks & 16) setenv("MACBOX_MSC_LIB", "/nonexistent-msc-proof", 1);
+        if (a->test_hooks & 32) setenv("MACBOX_METAL4_CMD", "1", 1);
         if (!device) {
             if (error_info_level() >= 2)
                 fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
@@ -2044,7 +2048,14 @@ static NTSTATUS init(void *p)
         size_t tlen = sizeof(translated);
         if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
             hflags |= 2ull;
+#if MACBOX_HAVE_MTL4
+        if (@available(macOS 26.0, *)) {
+            if ([device supportsFamily:MTLGPUFamilyMetal4]) hflags |= 8ull;
+        }
+#endif
+        if ((a->test_hooks & 32) && mtl4_cmd_active()) hflags |= 4ull;
         a->host_flags = hflags;
+        keep_rosetta_tables_once();
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         static int logged_path = 0;
         if (!logged_path) {
@@ -5932,7 +5943,8 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         }
         pthread_mutex_lock(&msc_compile_lock);
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len), mode);
+        int need_fp64 = dxil_has_fp64(dxil, len);
+        configure(compiler, ir_checked(dxil, len), need_fp64, mode);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
@@ -5968,7 +5980,18 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
             });
         }
         if (!out) {
-            snprintf(err, errlen, "the converter refused it (error %u)", e ? ir.ErrorCode(e) : 0);
+            const char *stage = "unknown";
+            switch (mode) {
+                case PLAIN: stage = "mesh"; break; // make_graphics uses PLAIN for mesh.
+                case EMULATED_VERTEX: stage = "emulated_vertex"; break;
+                case EMULATED_GEOMETRY: stage = "emulated_geometry"; break;
+                case COMPUTE_PLAIN: stage = "compute"; break;
+                case VERTEX_PLAIN: stage = "vertex"; break;
+                case FRAGMENT_PLAIN: stage = "pixel"; break;
+            }
+            snprintf(err, errlen, "the converter refused it (error %u) stage=%s op=%s dual=%d need_fp64=%d fp64_hook=%d",
+                     e ? ir.ErrorCode(e) : 0, stage, in ? "compile_link" : "create_input", dual,
+                     need_fp64, ir.FP64Emulation != NULL);
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);

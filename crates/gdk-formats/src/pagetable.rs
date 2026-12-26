@@ -68,27 +68,18 @@ impl Scratch {
         self.order_packed.clear();
         self.order_wide.clear();
         if packed {
-            self.order_packed.extend(
-                copies
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, &(start, len))| {
-                        let end = start.checked_add(len)?;
-                        (len != 0 && end <= LIMIT)
-                            .then_some((((1u64 << 41) - len) << 22) | (k as u64))
-                    }),
-            );
+            self.order_packed
+                .extend(copies.iter().enumerate().filter_map(|(k, &(start, len))| {
+                    let end = start.checked_add(len)?;
+                    (len != 0 && end <= LIMIT).then_some((((1u64 << 41) - len) << 22) | (k as u64))
+                }));
             self.order_packed.sort_unstable();
         } else {
-            self.order_wide.extend(
-                copies
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, &(start, len))| {
-                        let end = start.checked_add(len)?;
-                        (len != 0 && end <= LIMIT).then_some((len, k))
-                    }),
-            );
+            self.order_wide
+                .extend(copies.iter().enumerate().filter_map(|(k, &(start, len))| {
+                    let end = start.checked_add(len)?;
+                    (len != 0 && end <= LIMIT).then_some((len, k))
+                }));
             self.order_wide
                 .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }

@@ -6864,40 +6864,73 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
         if (out_res) *out_res = 0;
         return;
     }
-    atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
+    // wait_serial can publish synthetic progress after gpu_stopping. For a
+    // normal exit close the submit gate first, then sample the real callbacks.
+    // Once the gate is lost, a timeout or event bump must never become proof
+    // that it is safe to remove allocations.
+    if (!for_exit) atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
     int have_submit = trylock_mutex_ms(&submit_lock, 300);
-
-    u64 s0 = last_serial;
+    int all_drained = 0;
+    if (for_exit && have_submit && !gpu_dead()) {
+        u64 deadline = now_ns() + 2500000000ull;
+        all_drained = wait_done_contiguous(last_serial, deadline) >= last_serial;
+    }
+    if (atomic_exchange_explicit(&gpu_stopping, 1, memory_order_seq_cst)) all_drained = 0;
+    // A submission blocked on a slot now sees gpu_dead(). Allow it to
+    // relinquish the gate, but never certify this fallback as drained.
+    if (!have_submit) have_submit = trylock_mutex_ms(&submit_lock, 300);
+    int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
+    if (revoked) all_drained = 0;
+    u64 s0 = have_submit ? last_serial : 0;
     u64 d0 = last_direct_serial;
     u64 c0 = last_compute_serial;
     u64 rt0 = atomic_load_explicit(&rt_event_val, memory_order_acquire);
     u64 rtt0 = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
 
-    int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
-    int all_drained = 0;
-    if (for_exit && !revoked) {
-        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:2500];
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:2500];
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:300];
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:300];
-        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) [ap_done_ev waitUntilSignaledValue:ap_done_seq timeoutMS:500];
-        all_drained = 1;
-        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
-        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) all_drained = 0;
+    // Poll only at exit. A present can be newer than the last numbered
+    // submission. The direct/compute order events cover split work as well.
+    if (all_drained) {
+        u64 end = now_ns() + 1500000000ull;
+        for (;;) {
+            if (atomic_load_explicit(&gpu_revoked, memory_order_acquire) ||
+                atomic_load_explicit(&order_fault_seen, memory_order_acquire)) {
+                all_drained = 0;
+                break;
+            }
+            if ((!d0 || (event && event.signaledValue >= d0)) &&
+                (!c0 || (compute_event && compute_event.signaledValue >= c0)) &&
+                (!rt0 || (rt_event && rt_event.signaledValue >= rt0)) &&
+                (!rtt0 || (rt_tlas_event && rt_tlas_event.signaledValue >= rtt0)) &&
+                (!queue_order_seq || (queue_order_event && queue_order_event.signaledValue >= queue_order_seq)) &&
+                (!compute_order_seq || (compute_order_event && compute_order_event.signaledValue >= compute_order_seq)) &&
+                (!ap_done_seq || (ap_done_ev && ap_done_ev.signaledValue >= ap_done_seq)) &&
+                !atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire) &&
+                !atomic_load_explicit(&rt_blas_inflight, memory_order_acquire)) break;
+            if (now_ns() >= end) {
+                all_drained = 0;
+                break;
+            }
+            usleep(2000);
+        }
     }
 
     // Ensure async present worker is idle before ending residency so it cannot
     // submit a command buffer referencing unresident allocations during exit.
-    if (for_exit && ap_started && trylock_mutex_ms(&ap_lock, 300)) {
+    if (for_exit && ap_started) {
+        if (!trylock_mutex_ms(&ap_lock, 300)) {
+            all_drained = 0;
+            goto ap_done_wait;
+        }
         u64 ap_deadline = now_ns() + 300000000ull;
         while (ap_working && now_ns() < ap_deadline) {
             pthread_mutex_unlock(&ap_lock);
             usleep(2000);
-            if (!trylock_mutex_ms(&ap_lock, 50)) goto ap_done_wait;
+            if (!trylock_mutex_ms(&ap_lock, 50)) {
+                all_drained = 0;
+                goto ap_done_wait;
+            }
         }
+        if (ap_working || ap_has_job) all_drained = 0;
         ap_has_job = 0;
         ap_pending.out_c = nil;
         ap_pending.cur_c = nil;
@@ -6907,39 +6940,44 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
         pthread_mutex_unlock(&ap_lock);
     }
 ap_done_wait:
+    // Only invalidate the verdict from here on. All subsequent signals are
+    // escape hatches for waiters and say nothing about actual GPU progress.
+    if (rt0 != atomic_load_explicit(&rt_event_val, memory_order_acquire) ||
+        rtt0 != atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire) ||
+        atomic_load_explicit(&gpu_revoked, memory_order_acquire)) all_drained = 0;
 
-    s0 = last_serial;
-    d0 = last_direct_serial;
-    c0 = last_compute_serial;
     rt0 = atomic_load_explicit(&rt_event_val, memory_order_acquire);
     rtt0 = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
     u64 max_d = s0 > d0 ? s0 : d0;
     u64 max_c = s0 > c0 ? s0 : c0;
+    // With no submit lock, still release event waiters and end residency.
+    // Avoid reading the encoder's private counters in that fallback.
+    u64 q0 = have_submit ? queue_order_seq : (queue_order_event ? queue_order_event.signaledValue : 0);
+    u64 cq0 = have_submit ? compute_order_seq : (compute_order_event ? compute_order_event.signaledValue : 0);
+    u64 ready0 = have_submit ? ap_ready_seq : (ap_ready_ev ? ap_ready_ev.signaledValue : 0);
+    u64 done0 = have_submit ? ap_done_seq : (ap_done_ev ? ap_done_ev.signaledValue : 0);
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
     // During process exit, never submit a fresh `order_recovery_queue` command
     // buffer via `order_release` right before ending residency and exiting:
     // an unwaited CB on exit can wedge AGXDeviceUserClient in kernel `?E`.
-    if (!for_exit && (!all_drained || revoked)) {
-        bumped += (u64)order_release(queue_order_seq + 1024);
+    if (have_submit && !for_exit && (!all_drained || revoked)) {
+        bumped += (u64)order_release(q0 + 1024);
     } else {
-        bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
+        bumped += (u64)bump_shared_event(queue_order_event, q0 + 1024);
     }
-    bumped += (u64)bump_shared_event(compute_order_event, compute_order_seq + 1024);
+    bumped += (u64)bump_shared_event(compute_order_event, cq0 + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
     bumped += (u64)bump_shared_event(rt_tlas_event, rtt0 + 1024);
-    bumped += (u64)bump_shared_event(ap_ready_ev, ap_ready_seq + 1024);
-    bumped += (u64)bump_shared_event(ap_done_ev, ap_done_seq + 1024);
+    bumped += (u64)bump_shared_event(ap_ready_ev, ready0 + 1024);
+    bumped += (u64)bump_shared_event(ap_done_ev, done0 + 1024);
     if (s0 > 0) mark_serial_done(s0);
 
     if (for_exit && !all_drained && !revoked) {
         // Give any CBs unblocked by the event bumps a chance to retire cleanly
         // before detaching residency sets or dropping heap references.
         usleep(100000);
-        all_drained = 1;
-        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
     } else if ((!all_drained || revoked) && bumped > 0) {
         usleep(25000);
     }
@@ -7011,7 +7049,7 @@ ap_done_wait:
     static _Atomic int rev_logged, exit_logged;
     int should_log = for_exit ? (atomic_exchange(&exit_logged, 1) == 0) : (atomic_exchange(&rev_logged, 1) == 0);
     if (should_log) {
-        fprintf(stderr, "macbox_metal: teardown (%s): drained=%d events_bumped=%llu residency_ended=%d locked=%d/%d\n",
+        fprintf(stderr, "macbox_metal: teardown (%s): drained=%d events_bumped=%llu residency_ended=%d locked=%d/%d drain_check=callbacks\n",
                 why ? why : "?", all_drained, bumped, ended_res, have_submit, have_res);
         fflush(stderr);
     }
@@ -7091,6 +7129,101 @@ static void *teardown_sig_thread(void *arg)
         teardown_gpu_state("signal", 1, NULL, NULL, NULL);
     }
     _exit(128 + (int)sig);
+}
+
+// Rosetta looks up the target of every indirect branch in one table, moves to a
+// larger one as more code runs, and frees the old one when a thread exits, once
+// no running thread should still read it. Now and then one still does, and that
+// thread takes an access violation at an address nobody mapped (seen twice in
+// about 150 loads of an open world, as its table went from 8 to 16 MiB).
+// A thread stopped while it runs code counts as a reader for good, so one is
+// kept stopped: no table goes away under anyone. It costs no processor time.
+// Rosetta then also keeps what each finished thread leaves behind (8 KiB), so a
+// new one takes over every minute and the one before the last goes.
+struct table_keeper { pthread_t thread; _Atomic int running, leave; };
+static unsigned keeper_seconds = 60;
+
+static void *table_keeper_main(void *p)
+{
+    struct table_keeper *k = p;
+    // Stopped inside Rosetta itself it could hold one of its locks. Once this
+    // loop has gone round it is translated, and has nothing more to ask.
+    for (unsigned n = 0; !atomic_load_explicit(&k->leave, memory_order_relaxed); n++) {
+        if (n >= 100000) atomic_store_explicit(&k->running, 1, memory_order_relaxed);
+#if defined(__x86_64__)
+        __asm__ volatile("pause");
+#endif
+    }
+    return NULL;
+}
+
+static struct table_keeper *keep_tables(void)
+{
+    struct table_keeper *k = calloc(1, sizeof(*k));
+    if (!k) return NULL;
+    // No signal may be left to a thread that does not run.
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    int made = pthread_create(&k->thread, NULL, table_keeper_main, k) == 0;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (!made) {
+        free(k);
+        return NULL;
+    }
+    while (!atomic_load(&k->running)) usleep(200);
+    usleep(1000);
+    if (thread_suspend(pthread_mach_thread_np(k->thread)) != KERN_SUCCESS) {
+        atomic_store(&k->leave, 1);
+        pthread_join(k->thread, NULL);
+        free(k);
+        return NULL;
+    }
+    return k;
+}
+
+static void release_tables(struct table_keeper *k)
+{
+    if (!k) return;
+    atomic_store(&k->leave, 1);
+    thread_resume(pthread_mach_thread_np(k->thread));
+    pthread_join(k->thread, NULL);
+    free(k);
+}
+
+static void *renew_table_keepers(void *p)
+{
+    struct table_keeper *now = p, *before = NULL;
+    pthread_setname_np("macbox rosetta tables");
+    for (;;) {
+        sleep(keeper_seconds);
+        struct table_keeper *next = keep_tables();
+        if (!next) continue;
+        release_tables(before);
+        before = now;
+        now = next;
+    }
+    return NULL;
+}
+
+static void keep_rosetta_tables_once(void)
+{
+    static _Atomic int done;
+    if (atomic_exchange(&done, 1) != 0) return;
+    const char *e = getenv("MACBOX_ROSETTA_TABLES");
+    if (e && !strcmp(e, "0")) return;
+    int translated = 0;
+    size_t len = sizeof(translated);
+    if (sysctlbyname("sysctl.proc_translated", &translated, &len, NULL, 0) != 0 || translated != 1) return;
+    struct table_keeper *first = keep_tables();
+    if (!first) return;
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_t th;
+    if (pthread_create(&th, NULL, renew_table_keepers, first) == 0) pthread_detach(th);
+    else release_tables(first);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
 static void install_signal_teardown_once(void)

@@ -5,12 +5,13 @@
 //! [`pagetable`] (the title-memory page table the GPU's shaders look
 //! addresses up in), [`extents`] (where the copies a submission flushed
 //! sit in memory, so a byte window reaches only the copies that can
-//! hold it), [`bcpack`] (BCPack texture decompression) and [`xma`] (the XMA2
-//! audio decoder). Opus and the zlib streams used by hardware decompression
-//! are decoded in `gdk-hle`, with `opus-pure` and `miniz_oxide`.
+//! hold it), [`bcpack`] (BCPack texture decompression), [`inflate`] (the zlib
+//! streams used by hardware decompression) and [`xma`] (the XMA2 audio
+//! decoder). Opus is decoded in `gdk-hle`, with `opus-pure`.
 
 pub mod bcpack;
 pub mod extents;
+pub mod inflate;
 pub mod pagetable;
 pub mod texture;
 pub mod xma;

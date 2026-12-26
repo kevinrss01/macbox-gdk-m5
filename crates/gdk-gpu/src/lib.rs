@@ -19,6 +19,8 @@
 // mac: `MACBOX_AB`, one switch flipped while running; plain std,
 // so its tests run everywhere.
 mod ab;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod read_mostly;
 #[cfg(windows)]
 mod fx;
 
@@ -181,6 +183,12 @@ mod nmt_tex;
 // `internal notes`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod nmt_pages;
+#[cfg(any(windows, test))]
+mod page_batch;
+#[cfg(any(windows, test))]
+mod span_eviction;
+#[cfg(any(windows, test))]
+mod upload_assist;
 // mac: three cuts of the preparing at the cell (`MACBOX_PREP_FLUSH`,
 // `MACBOX_PREP_NULLS`, `MACBOX_PREP_GATHER`, `internal notes`), and
 // their line; plain std, so its tests run everywhere.
@@ -309,7 +317,8 @@ pub fn metal_physical_released(base: usize) {
 pub use host::{MeshSupport, host_mesh_support, on_failure};
 #[cfg(windows)]
 pub use physical_runs::{
-    mapped as physical_mapped, mapped_metal as physical_mapped_metal, unmapped as physical_unmapped,
+    SliceAt as PhysicalSliceAt, mapped as physical_mapped, mapped_metal as physical_mapped_metal,
+    mapped_metal_many as physical_mapped_metal_many, unmapped as physical_unmapped,
 };
 
 /// Wraps committed title memory `[at, at + len)` for Metal (`MACBOX_GPU=metal`).
@@ -475,4 +484,11 @@ mod read_file_tests {
         }
         assert!(super::read_file(&dir.path().join("missing")).is_err());
     }
+}
+
+/// Times a call of the title's loading threads in the feed trace
+/// (`MACBOX_METAL_FEED_TRACE`), until what it returns goes.
+#[cfg(windows)]
+pub fn feed_span(kind: char, more: [u64; 3]) -> metal::feed::Loading {
+    metal::feed::Loading::new(kind, more)
 }

@@ -15,6 +15,8 @@ pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
+#[cfg(any(windows, test))]
+mod inflate_cache;
 #[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]

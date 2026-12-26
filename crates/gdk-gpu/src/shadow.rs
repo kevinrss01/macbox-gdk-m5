@@ -2702,6 +2702,20 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
 pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
+    holding(address, len, false).0
+}
+
+/// The innermost title buffer holding `address`, if one does, and the addresses
+/// `(first, past)` around it with the same answer, until [`lookup_epoch`] changes.
+pub(crate) fn buffer_around(address: u64) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    holding(address, 1, true)
+}
+
+type Extent = (u64, u64);
+
+/// [`buffer_holding`], with where its answer stays the same if that is known.
+/// `ranged`: look again rather than answer without.
+fn holding(address: u64, len: u64, ranged: bool) -> (Option<Extent>, Option<Extent>) {
     const RANGE_SETS: usize = 32;
 
     #[derive(Clone, Copy)]
@@ -2715,11 +2729,14 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
 
     impl HoldRange {
         const EMPTY: Self = Self { epoch: 0, valid_lo: 0, valid_hi: 0, start: 0, end: 0 };
+        /// `start` where no buffer holds the addresses.
+        const NONE: u64 = u64::MAX;
 
         #[inline]
-        fn matches(&self, epoch: u64, address: u64, end: u64) -> Option<(u64, u64)> {
+        fn matches(&self, epoch: u64, address: u64, end: u64) -> Option<(Option<Extent>, Extent)> {
             if self.epoch == epoch && address >= self.valid_lo && address < self.valid_hi && end <= self.end {
-                Some((self.start, self.end - self.start))
+                let buffer = (self.start != Self::NONE).then(|| (self.start, self.end - self.start));
+                Some((buffer, (self.valid_lo, self.valid_hi)))
             } else {
                 None
             }
@@ -2755,7 +2772,7 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
         }
     }
 
-    let end = address.checked_add(len.max(1))?;
+    let Some(end) = address.checked_add(len.max(1)) else { return (None, None) };
     let epoch = LOOKUP_EPOCH.load(Ordering::Acquire);
     thread_local! {
         // Per-entry epoch-stamped cache: 1-entry MRU + 64-entry 2-way
@@ -2767,23 +2784,23 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     let slot = (address.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ end) as usize & 255;
     let cached = HOLD_CACHE.with(|c| {
         let mut g = c.borrow_mut();
-        if let Some(hit) = g.mru.matches(epoch, address, end) {
-            return Some(Some(hit));
+        if let Some((buffer, around)) = g.mru.matches(epoch, address, end) {
+            return Some((buffer, Some(around)));
         }
-        if let Some(hit) = g.ranges[set_idx][0].matches(epoch, address, end) {
+        if let Some((buffer, around)) = g.ranges[set_idx][0].matches(epoch, address, end) {
             g.mru = g.ranges[set_idx][0];
-            return Some(Some(hit));
+            return Some((buffer, Some(around)));
         }
-        if let Some(hit) = g.ranges[set_idx][1].matches(epoch, address, end) {
+        if let Some((buffer, around)) = g.ranges[set_idx][1].matches(epoch, address, end) {
             let e = g.ranges[set_idx][1];
             g.ranges[set_idx][1] = g.ranges[set_idx][0];
             g.ranges[set_idx][0] = e;
             g.mru = e;
-            return Some(Some(hit));
+            return Some((buffer, Some(around)));
         }
         let e = g.exact[slot];
-        if e.epoch == epoch && e.addr == address && e.end == end {
-            Some(if e.len == u64::MAX { None } else { Some((e.start, e.len)) })
+        if e.epoch == epoch && e.addr == address && e.end == end && !ranged {
+            Some((if e.len == u64::MAX { None } else { Some((e.start, e.len)) }, None))
         } else {
             None
         }
@@ -2791,6 +2808,8 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     if let Some(res) = cached {
         return res;
     }
+    #[cfg(windows)]
+    let mut lap = crate::metal::feed::Lap::start();
     let (res, range_entry) = {
         let map = buffers_read();
         let lowest = end.saturating_sub(BIG_THRESHOLD);
@@ -2841,6 +2860,12 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
                 });
                 (Some((s, s_end - s)), range)
             }
+            // Nor does one hold any address from here to where the next starts: it
+            // would hold this one too.
+            None if len <= 1 => {
+                let hi = map.range((address.saturating_add(1), 0)..).next().map_or(u64::MAX, |(k, _)| k.0);
+                (None, (address < hi).then_some(HoldRange { epoch, valid_lo: address, valid_hi: hi, start: HoldRange::NONE, end: u64::MAX }))
+            }
             None => (None, None),
         }
     };
@@ -2860,7 +2885,9 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
             None => HoldExact { epoch, addr: address, end, start: 0, len: u64::MAX },
         };
     });
-    res
+    #[cfg(windows)]
+    lap.mark(crate::metal::feed::Part::HoldWalk);
+    (res, range_entry.map(|r| (r.valid_lo, r.valid_hi)))
 }
 
 /// The innermost entry holding `[address, end)`: the one starting closest
@@ -5834,6 +5861,22 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         // Before inner_a: range-caches `[base, base + 0x10_0000)` to outer, must NOT mask inner_a.
         assert_eq!(buffer_holding(base + 0x100, 1), Some((base, big_len)));
+        // Every address of the range has the answer, the ones next to it may not.
+        for at in [base + 0x100, base + 0x10_4000, base + 0x12_0000, base + 0x15_0000] {
+            for _ in 0..2 {
+                let (Some(buffer), Some((first, past))) = buffer_around(at) else { panic!("held") };
+                assert!((first..past).contains(&at) && past <= buffer.0 + buffer.1);
+                assert_eq!([first, at, past - 1].map(|a| buffer_holding(a, 1)), [Some(buffer); 3]);
+            }
+        }
+        assert_eq!(buffer_around(base + 0x100).1.unwrap().1, base + 0x10_0000, "up to the first inner buffer");
+        // Below the outer buffer nothing holds an address, up to its start.
+        for at in [base - 0x5000, base - 0x4000, base - 1] {
+            let (None, Some((first, past))) = buffer_around(at) else { panic!("held by none") };
+            assert!(first <= at && past == base);
+            assert_eq!([at, past - 1].map(|a| buffer_holding(a, 1)), [None; 2]);
+            assert_eq!(buffer_holding(at, 0x1_0000), None, "a range that only starts there");
+        }
         assert_eq!(buffer_holding(base + 0x8_0000, 256), Some((base, big_len)));
         assert_eq!(buffer_holding(base + 0x10_0000, 1), Some((base + 0x10_0000, 0x1_0000)));
         assert_eq!(buffer_holding(base + 0x10_4000, 16), Some((base + 0x10_0000, 0x1_0000)));

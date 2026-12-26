@@ -606,6 +606,46 @@ Creates a second Metal command queue; work the runtime marks as coming from one 
 - **Notes:** Read once, when the Metal device is created.
 - **Read in:** `tools/macos/metal-bridge.sh`
 
+### `MACBOX_METAL_CHUNK_WORDS`
+
+Splits the title's command lists into Metal command buffers of at most about this many words, so the GPU can start on the first ones while the rest is still being encoded. When the GPU has little work left, the submit thread sends about a quarter to two thirds of that size, and whole pieces once it has enough.
+
+- **Values:** A number of words (trimmed), clamped to 8000 through 1000000; anything that is not a number behaves as unset
+- **When unset:** 160000 words, with a smaller first command buffer, and waiting batches joined up to 256000 words whatever the GPU has left
+- **Notes:** One command list is never cut, so a long one can exceed the size. The order of the work and its barriers stay the same.
+- **Read in:** `crates/gdk-gpu/src/metal/queue.rs`
+
+### `MACBOX_METAL_LATE_SUBMIT`
+
+Runs the work of each `ExecuteCommandLists` (mirroring the descriptor heaps, uploading changed textures, queueing the lists) on one worker, so the title's thread goes on at once. Queue signals, waits and presents go through the same worker, in the order of the calls.
+
+- **Values:** `1` turns it on (trimmed); anything else is off
+- **When unset:** Off (the calling thread does the work).
+- **Notes:** The lists are taken at the call, as a title may record them again right after it. What they read is taken shortly after the call instead of during it, which Direct3D 12 allows as a title must leave it alone until the GPU has run them. With `MACBOX_METAL_UPLOAD_AHEAD=1` the same worker does that pass, right behind each present.
+- **Read in:** `crates/gdk-gpu/src/metal/queue.rs`
+
+### `MACBOX_METAL_RECORD_FIRST`
+
+Gives the threads that record command lists, and the one that hands them to the GPU, the highest priority below real time. macOS then runs them on the fastest cores even while the title's other workers are busy.
+
+- **Values:** `1` turns it on (trimmed); anything else is off
+- **When unset:** Off (threads keep the priorities the title gave them).
+- **Notes:** A thread counts as a recorder once it has started 64 lists. The title's other workers then run on the slower cores more often. A title that asks for a thread's priority is told the new one.
+- **Read in:** `crates/gdk-gpu/src/metal/record_first.rs`
+
+### `MACBOX_METAL_REUSE_STAGING`
+
+With `MACBOX_TIGHT_HEAPS=1`, set this to `1` to reuse 16 MiB upload buffers while retaining compact texture heaps. The idle pool holds up to eight large buffers on devices with at least 24 GiB of working set. Under pressure or on smaller devices it holds at most four. The existing small buffer limits still apply. The normal heap profile already reuses large buffers and ignores this option.
+
+### `MACBOX_METAL_UPLOAD_AHEAD`
+
+Runs a full texture upload pass on a worker as soon as a frame is queued for presentation, while the title records the next one. The pass before the frame's first submission still runs and uploads what changed since, so the GPU reads the same textures and the submitting thread waits less.
+
+- **Values:** `1` turns it on (trimmed); anything else is off
+- **When unset:** Off.
+- **Notes:** A texture still being written during the first pass is uploaded twice. With `MACBOX_METAL_FRAME_TRACE=1`, `upload_full_us` leaves the early pass out and `upload_prep_us` counts both.
+- **Read in:** `crates/gdk-gpu/src/metal/queue.rs`
+
 ### `MACBOX_METAL_CONTENTION_RELIEF`
 
 With 1/none, compute pipelines are created with Metal's contention-relief option set to that value.
@@ -1145,6 +1185,23 @@ Consecutive texture uploads that need converting from the console's tiled layout
 - **When unset:** On.
 - **Read in:** `tools/macos/metal-bridge-submit.sh`, `tools/macos/metal-bridge-mtl4-cmd.sh`
 
+### `MACBOX_UPLOAD_ASSIST`
+
+Set to `1` to prepare a full batch of viewed textures on the caller and up to five dedicated
+helpers. The shared pool size caps the combined worker count. Each bucket detiles its own
+rows locally, and all buckets finish before the original ordered publication and pin checks.
+The default uses the shared pool. Additional workers may compete with other CPU work.
+
+With assistance enabled, `MACBOX_UPLOAD_HELPERS=1..5` caps the dedicated team.
+The cap defaults to five. `MACBOX_UPLOAD_ABOVE_NORMAL=1` requests the Windows
+above-normal priority on those workers alone. The caller and the shared pool
+keep their existing priorities. Both switches leave the upload order intact.
+
+With `MACBOX_METAL_FRAME_TRACE=1`, `upload_full_us` measures full upload processing and
+`upload_prep_us` measures the preparation phase inside it. Do not sum them. Both report work
+finishing since the previous present and may straddle a frame boundary. `assisted_buckets`
+counts buckets sent through this path, including any handled by the caller.
+
 ### `MACBOX_METAL_GPU_DETILE`
 
 When on, console textures stored in the console's tiled memory layout are converted to the plain layout by a GPU compute shader; turning it off does the conversion on the CPU.
@@ -1345,6 +1402,13 @@ Reduces lock contention in the bookkeeping of which resources a descriptor heap'
 - **When unset:** Off.
 - **Notes:** Read once, at the first view heap. MACBOX_AB refuses to flip it. MACBOX_CENSUS_BATCH=1 does nothing without it.
 - **Read in:** `crates/gdk-gpu/src/mac_switches.rs`
+
+### `MACBOX_METAL_MIRROR_CALLER`
+
+Set to `1` to run the first stripe of a parallel descriptor update on the
+submitting thread. Other stripes use the shared workers. The caller waits for
+every stripe before publication. This does not change guards or page tracking.
+The default submits all parallel stripes to the shared workers.
 
 ### `MACBOX_HEAP_DEFER_GUARD`
 
@@ -1885,11 +1949,11 @@ Makes each command buffer on the main queue wait for the one before it through a
 
 ### `MACBOX_MTL4_SYNC_MODE`
 
-Chooses how the Metal 4 command path (MACBOX_METAL4_CMD=1) makes one encoder's GPU work finish before the next encoder's starts: with fences between encoders, with queue-wide barriers, or with both.
+Chooses how the Metal 4 command path (MACBOX_METAL4_CMD=1) orders successive encoders.
 
 - **Values:** Queue or 0 -> queue barriers only; both or 2 -> fences and queue barriers; any other non-empty value -> fence
-- **When unset:** Fence
-- **Notes:** Only compiled in when the bridge was built with Metal 4 support.
+- **Default** is both.
+- **Visibility** uses `MTL4VisibilityOptionResourceAlias` on encoder and queue barriers. A fence alone can leave a reader with stale values when two buffers map the same pages. Keep the queue barriers enabled for overlapping mappings.
 - **Read in:** `tools/macos/metal-bridge-mtl4-cmd.sh`
 
 ### `MACBOX_MTL4_WAIT_SECS`
@@ -2181,6 +2245,15 @@ Offline pre-build mode for the Metal pipeline cache: pipelines are compiled stra
 - **Read in:** `crates/gdk-gpu/src/metal/mod.rs`, `crates/gdk-gpu/src/pipeline.rs`, `tools/macos/metal-bridge.sh`
 
 ## Storage
+
+### `MACBOX_DSTORAGE_INFLATE_CACHE`
+
+Allows DirectStorage workers to reuse a completed zlib decode when both the compressed bytes and the destination length match. A sampled key chooses the slot. Workers compare every source byte before accepting a hit. They still read the source, publish the destination through the usual path and retain queue ordering.
+
+- **Values:** `1` enables the experiment. Other values keep it off.
+- **When unset:** Off.
+- **Scope:** Only complete results of 8 to 64 KiB with a smaller compressed input are eligible. The process keeps at most 1,024 entries (128 MiB of payload, plus metadata and transient worker references). No cache files are written. Five-second counters report hits, misses and bytes served.
+- **Read in:** `crates/gdk-hle/src/modules/dstorage.rs`
 
 ### `MACBOX_DSTORAGE_MULTI_HANDLE`
 
@@ -2548,3 +2621,20 @@ Sets the per-frame byte budget in KiB for checking small untracked atlases. The 
 Set to `1` to skip opaque, multi-target scene draws classified as conservative rasterization. This diagnostic can hide other geometry and is off by default.
 
 - **Read in** `crates/gdk-gpu/src/list/metal.rs`
+
+
+### `MACBOX_METAL_FEED_TRACE`
+
+Off by default. Level `1` samples the timeline of list recording, submission,
+encoding and completion. Level `2` records every frame and includes storage
+submissions (`b`), reads and decompression (`d`), mapping (`m`), aliasing (`A`),
+virtual frees (`f`), resource creation (`r`) and GPU waits (`g`). The trace
+reports dropped events. Use it for diagnosis and disable it for timing runs.
+
+### `MACBOX_WINDOW_BACKGROUND`
+
+Set to `1` for a windowed input replay with `MACBOX_KEYS_FILE` and
+`MACBOX_HOST_PADS=0`. The replacement window requests no activation and
+goes behind the other windows. The host can still control activation and
+occlusion. Treat timings from occluded windows separately. The switch is
+off by default and has no effect in full screen.

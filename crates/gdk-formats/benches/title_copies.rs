@@ -151,7 +151,10 @@ fn main() {
     // asked for every copy whole: each copy's memory in one range.
     let mut current: HashMap<usize, (usize, Ranges)> = HashMap::with_capacity(COPIES);
     for (key, &(start, len)) in world.iter().enumerate() {
-        current.insert(key, (key, Ranges::whole(start as usize, (start + len) as usize)));
+        current.insert(
+            key,
+            (key, Ranges::whole(start as usize, (start + len) as usize)),
+        );
     }
 
     // One submission both ways on the same state, untimed: what they

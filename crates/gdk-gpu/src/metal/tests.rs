@@ -917,6 +917,53 @@ fn mtl4_conc_phase(phase: &str) {
 
 const MTL4_CMD_PHASE: &str = "MACBOX_TEST_MTL4_CMD_PHASE";
 
+/// Two no-copy buffers point at the same final page. Prime the reader
+/// through the short mapping, update the page through the long mapping,
+/// then exercise the actual barrier emitted by the bridge.
+fn mtl4_read_after_aliased_write(m: &Metal) {
+    const PAGE: usize = 1 << 16;
+    const WORDS: usize = 4096;
+    let data = Memory::new(PAGE * 2);
+    let before = Memory::new(PAGE);
+    let after = Memory::new(PAGE);
+    let whole = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: the second half of a live two-page allocation.
+    let short = m.wrap(unsafe { data.at.add(PAGE) }, PAGE).unwrap();
+    let a = m.wrap(before.at, PAGE).unwrap();
+    let b = m.wrap(after.at, PAGE).unwrap();
+    let read = m.compute_pipeline_msl(r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void main_cs(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]],
+                            uint i [[thread_position_in_grid]]) { dst[i] = src[i] + 1u; }
+    "#, [32, 1, 1]).unwrap();
+    let write = m.compute_pipeline_msl(r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void main_cs(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]],
+                            uint i [[thread_position_in_grid]]) { dst[16384u+i] = src[i] + i + 71u; }
+    "#, [32, 1, 1]).unwrap();
+    let errors = m.errors();
+    let mut s = Stream::default();
+    let groups = [(WORDS / 32) as u32, 1, 1];
+    s.dispatch(read.handle, read.threads, (short.handle, a.handle), &[], groups);
+    s.barrier();
+    s.dispatch(write.handle, write.threads, (a.handle, whole.handle), &[], groups);
+    s.barrier();
+    s.dispatch(read.handle, read.threads, (short.handle, b.handle), &[], groups);
+    let serial = m.submit(&mut s).expect("submit overlapping mappings");
+    assert!(m.wait(serial, Duration::from_secs(3)) >= serial);
+    assert_eq!(m.errors(), errors);
+    for h in [whole.handle, short.handle, a.handle, b.handle, read.handle, write.handle] {
+        m.release(h);
+    }
+    for i in 0..WORDS {
+        assert_eq!(before.words()[i], 1, "initial read at {i}");
+        assert_eq!(data.words()[PAGE / 4 + i], 72 + i as u32, "write at {i}");
+        assert_eq!(after.words()[i], 73 + i as u32, "stale aliased read at {i}");
+    }
+}
+
 #[test]
 fn mtl4_cmd_unified_compute_blit_render_and_drain() {
     const NAME: &str = "mtl4_cmd_unified_compute_blit_render_and_drain";
@@ -978,13 +1025,19 @@ kernel void main_cs(device const uint *src [[buffer(0)]], device uint *dst [[buf
         for h in [w.handle, dst_w.handle, pipe.handle, tex_a.handle, tex_b.handle] {
             m.release(h);
         }
+        mtl4_read_after_aliased_write(m);
         return;
     }
-    let Some(_m) = bridge(NAME) else { return };
+    let Some(m) = bridge(NAME) else { return };
+    if !m.supports_command_tests {
+        println!("SKIPPED {NAME}: Metal 4 command encoding unavailable");
+        return;
+    }
     let exe = std::env::current_exe().unwrap();
     let out = std::process::Command::new(&exe)
         .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
         .env(MTL4_CMD_PHASE, "run")
+        .env("MACBOX_TEST_FORCE_MTL4_CMD", "1")
         .env("MACBOX_METAL4_CMD", "1")
         .output()
         .unwrap();
@@ -1058,6 +1111,10 @@ fn mtl4_cmd_inline_temporal_upscaler_and_indirect_draws() {
         return;
     }
     let Some(m) = bridge(NAME) else { return };
+    if !m.supports_command_tests {
+        println!("SKIPPED {NAME}: Metal 4 command encoding unavailable");
+        return;
+    }
     match m.compute_pipeline(BINDING, false) {
         Ok(p) => m.release(p.handle),
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
@@ -1070,6 +1127,7 @@ fn mtl4_cmd_inline_temporal_upscaler_and_indirect_draws() {
     let out = std::process::Command::new(&exe)
         .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
         .env(MTL4_UPSCALER_PHASE, "run")
+        .env("MACBOX_TEST_FORCE_MTL4_CMD", "1")
         .env("MACBOX_METAL4_CMD", "1")
         .output()
         .unwrap();

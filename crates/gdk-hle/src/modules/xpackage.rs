@@ -116,6 +116,11 @@ extern "system" fn progress(_: This, _: *const c_void, out: *mut Progress) {
     );
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROGRESS_REMOVED: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 /// The completed installation has no pending progress callbacks to wait for.
 /// Unlike the shared `unregister`, it takes the monitor.
 extern "system" fn unregister_progress(
@@ -124,6 +129,8 @@ extern "system" fn unregister_progress(
     _token: u64,
     _wait: bool,
 ) -> bool {
+    #[cfg(test)]
+    PROGRESS_REMOVED.set(Some((_monitor as usize, _token, _wait)));
     true
 }
 
@@ -316,7 +323,8 @@ mod tests {
 
         let this: This = &OBJECT;
         let register = method::<Register>(&OBJECT, 0x48);
-        assert_eq!(VTABLE.0[0x50 / 8], unregister_progress as *const ());
+        // The compiler can emit the same function at different addresses.
+        // Check the actual arguments received through the slot instead.
         let unregister = method::<Unregister>(&OBJECT, 0x50);
         for wait in [false, true] {
             let mut token = 0;
@@ -331,7 +339,10 @@ mod tests {
                 S_OK
             );
             assert_ne!(token, 0);
-            assert!(unregister(this, monitor(), token, wait));
+            let observed = monitor();
+            PROGRESS_REMOVED.set(None);
+            assert!(unregister(this, observed, token, wait));
+            assert_eq!(PROGRESS_REMOVED.take(), Some((observed as usize, token, wait)));
         }
     }
 

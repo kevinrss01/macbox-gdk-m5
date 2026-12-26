@@ -20,6 +20,8 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
+pub use crate::metal::memory::SliceAt;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -54,29 +56,28 @@ pub fn mapped(at: usize, len: usize, section: usize, index: usize) {
     }
 }
 
-/// `xmem` mapped `len` bytes of a Metal-backed `section` (`handle`, byte
-/// `base_offset`, GPU address `gpu`) from page `index` at `at`.
+/// `xmem` mapped a slice of a Metal-backed `section` from page `index` on.
 #[cfg(windows)]
-pub fn mapped_metal(
-    at: usize,
-    len: usize,
-    handle: u64,
-    base_offset: usize,
-    gpu: u64,
-    section: usize,
-    index: usize,
-) {
+pub fn mapped_metal(slice: SliceAt, section: usize, index: usize) {
+    mapped_metal_many(&[(slice, section, index)]);
+}
+
+/// [`mapped_metal`] for views mapped together: each with its section and the
+/// page it starts with there.
+#[cfg(windows)]
+pub fn mapped_metal_many(views: &[(SliceAt, usize, usize)]) {
     if crate::metal::on() {
-        crate::metal::memory::wrap_slice(at, len, handle, base_offset, gpu);
+        let slices: Vec<SliceAt> = views.iter().map(|v| v.0).collect();
+        crate::metal::memory::wrap_slices(&slices);
     }
     if counting() {
-        VIEWS_NOW.fetch_add(1, Relaxed);
+        VIEWS_NOW.fetch_add(views.len() as i64, Relaxed);
     }
     if on() {
-        VIEWS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(at, (len, section, index));
+        let mut map = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        for (slice, section, index) in views {
+            map.insert(slice.at, (slice.len, *section, *index));
+        }
     }
 }
 

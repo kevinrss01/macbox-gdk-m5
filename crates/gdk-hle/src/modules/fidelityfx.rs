@@ -500,12 +500,15 @@ mod tests {
         assert_eq!(backend.header.next, &raw mut version);
     }
 
-    /// Without the PC build the title's own DLL serves its imports.
+    /// Without the PC build the title serves its own imports unless the Metal
+    /// backend provides the spatial implementation.
     #[test]
-    fn without_the_dll_the_titles_own_runs() {
+    fn without_the_dll_only_the_spatial_backend_can_serve_imports() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load(dir.path()).err().unwrap().contains(DLL));
-        assert!(!serving());
+        assert!(HOST.get().is_none());
+        let spatial = spatial::selected();
+        assert_eq!(serving(), spatial);
         let symbol = gdk_pe::ImportSymbol::Name {
             hint: 0,
             name: "ffxCreateContext".into(),
@@ -513,7 +516,7 @@ mod tests {
         let resolver = crate::HleResolver::new(crate::HostPolicy::none());
         assert_eq!(
             resolver.classify("amd_fidelityfx_loader_xbox.dll", &symbol),
-            None
+            spatial.then_some(crate::Provenance::Hle)
         );
     }
 

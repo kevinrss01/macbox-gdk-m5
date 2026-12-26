@@ -809,6 +809,15 @@ The threads that submit and present frames are raised once to the highest intera
 - **When unset:** On.
 - **Read in:** `tools/macos/metal-bridge.sh`
 
+### `MACBOX_ROSETTA_TABLES`
+
+Rosetta frees its old table of branch targets as it moves to a larger one. A thread that still reads the old one takes an access violation and ends the title, which happened now and then while a large world loaded. MacBox keeps the tables of the last minute or two in place.
+
+- **Values:** 0 turns it off; any other value leaves it on
+- **When unset:** On.
+- **Notes:** Costs no processor time, and at most the tables' own size (about 32 MiB once 16 MiB are in use) plus 8 KiB for each thread that ended in the last two minutes. Does nothing without Rosetta.
+- **Read in:** `tools/macos/metal-bridge-submit.sh`
+
 ### `MACBOX_PIPELINE_SKIP`
 
 A draw or compute dispatch whose pipeline is not compiled within the frame's wait budget is skipped instead of waited for. This keeps frames short while shaders compile but can leave things missing on screen until the pipeline is ready.

@@ -402,6 +402,8 @@ impl Drop for MetalPipeline {
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Pipelines refused: input layout, rectangle list, unsupported/converter, untranslated stage, mesh>32KiB.
 static REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Cumulative failed graphics lookups. Geometry selection and binding can query one draw twice.
+pub(crate) static FAILED_RENDER_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 /// Direct MSL compute pipelines: compiled ok, compile failed (fell back to DXIL), emitted None.
 static DIRECT_MSL_OK: AtomicU64 = AtomicU64::new(0);
 static DIRECT_MSL_ERR: AtomicU64 = AtomicU64::new(0);
@@ -941,7 +943,16 @@ impl MetalPipeline {
         let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    key = %super::make::key(shaders, Some(g)),
+                    presented = crate::queue::presented(),
+                    colors = ?targets.colors,
+                    depth = targets.depth,
+                    inputs = inputs.len(),
+                    "metal: render pipeline refused"
+                );
                 return refuse(2, "render pipeline", shaders);
             }
         };

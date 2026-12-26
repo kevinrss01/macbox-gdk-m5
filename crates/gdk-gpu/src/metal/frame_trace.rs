@@ -31,6 +31,9 @@ pub(crate) struct Counters {
     pipeline_requests: AtomicU64,
     pending_pipelines: Work,
     submits: Work,
+    full_uploads: Work,
+    upload_prep: Work,
+    assisted_buckets: AtomicU64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -42,11 +45,16 @@ pub(crate) struct Sample {
     pub(crate) pipeline_ready_us: u64,
     pub(crate) submit_calls: u64,
     pub(crate) submit_us: u64,
+    pub(crate) upload_full_us: u64,
+    pub(crate) upload_prep_us: u64,
+    pub(crate) assisted_buckets: u64,
 }
 
 impl Counters {
-    pub(crate) fn list(&self, elapsed: Duration) {
-        self.lists.note(elapsed);
+    /// `calls` recording calls that took `elapsed` together.
+    pub(crate) fn lists(&self, calls: u64, elapsed: Duration) {
+        self.lists.calls.fetch_add(calls, Relaxed);
+        self.lists.nanoseconds.fetch_add(elapsed.as_nanos() as u64, Relaxed);
     }
 
     pub(crate) fn pipeline_request(&self) {
@@ -61,6 +69,15 @@ impl Counters {
         self.submits.note(elapsed);
     }
 
+    pub(crate) fn full_upload(&self, elapsed: Duration) {
+        self.full_uploads.note(elapsed);
+    }
+
+    pub(crate) fn upload_prep(&self, elapsed: Duration, assisted_buckets: usize) {
+        self.upload_prep.note(elapsed);
+        self.assisted_buckets.fetch_add(assisted_buckets as u64, Relaxed);
+    }
+
     pub(crate) fn take(&self) -> Sample {
         let (list_calls, list_us) = self.lists.take();
         let (pipeline_pending, pipeline_ready_us) = self.pending_pipelines.take();
@@ -73,7 +90,34 @@ impl Counters {
             pipeline_ready_us,
             submit_calls,
             submit_us,
+            upload_full_us: self.full_uploads.take().1,
+            upload_prep_us: self.upload_prep.take().1,
+            assisted_buckets: self.assisted_buckets.swap(0, Relaxed),
         }
+    }
+}
+
+thread_local! {
+    /// This thread's recording calls since a list closed on it, and the time in
+    /// them (`feed::cycles`): thousands a frame, on several threads.
+    static LISTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A recording call took `cycles`.
+#[inline]
+pub(crate) fn note_list(cycles: u64) {
+    LISTS.with(|l| {
+        let (calls, spent) = l.get();
+        l.set((calls + 1, spent + cycles));
+    });
+}
+
+/// Adds this thread's recording calls to the frame's (at a list's close).
+pub(crate) fn flush_lists() {
+    let Some(counters) = counters() else { return };
+    let (calls, spent) = LISTS.with(|l| l.replace((0, 0)));
+    if calls != 0 {
+        counters.lists(calls, Duration::from_nanos(super::feed::nanoseconds(spent)));
     }
 }
 
@@ -97,12 +141,13 @@ mod tests {
     fn synthetic_recording_and_submit_are_taken_once_per_present() {
         // Two recordings, including one pending pipeline, and a submit.
         let counters = Counters::default();
-        counters.list(Duration::from_micros(450));
-        counters.list(Duration::from_micros(100));
+        counters.lists(2, Duration::from_micros(550));
         counters.pipeline_request();
         counters.pipeline_request();
         counters.pending_pipeline(Duration::from_micros(400));
         counters.submit(Duration::from_micros(75));
+        counters.upload_prep(Duration::from_micros(87), 6);
+        counters.full_upload(Duration::from_micros(163));
         assert_eq!(
             counters.take(),
             Sample {
@@ -113,6 +158,9 @@ mod tests {
                 pipeline_ready_us: 400,
                 submit_calls: 1,
                 submit_us: 75,
+                upload_full_us: 163,
+                upload_prep_us: 87,
+                assisted_buckets: 6,
             }
         );
         assert_eq!(counters.take(), Sample::default());

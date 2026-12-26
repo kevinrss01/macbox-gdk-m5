@@ -723,6 +723,10 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if let Some(Some(cache)) = INFLATE_CACHE.get() {
+                let (hits, misses, saved_bytes) = cache.take_stats();
+                tracing::info!(hits, misses, saved_bytes, "dstorage: zlib cache");
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1215,8 +1219,13 @@ fn queue(this: QueueRef, command: Command) {
             }
             let reads = lanes.submit(id);
             scheduler.wake(&lanes, reads);
+        } else {
+            // Only work already in flight can release a slot here.
+            lanes = scheduler.wait_finished(lanes);
         }
-        lanes = scheduler.wait_finished(lanes);
+        // submit() drains the held and unsubmitted lists and can complete
+        // statuses synchronously. Check capacity before waiting for a worker
+        // that may have no reads at all.
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1247,6 +1256,7 @@ extern "system" fn submit(this: QueueRef) {
     };
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len() + l.held.len());
+    let _span = gdk_gpu::feed_span('b', [id as u64, pending as u64, 0]);
     tracing::debug!(commands = pending, "dstorage: submit");
     let before = lanes.overtaken[0];
     let reads = lanes.submit(id);
@@ -1273,6 +1283,10 @@ extern "system" fn close(this: QueueRef) {
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
+    let _span = gdk_gpu::feed_span(
+        'd',
+        [u64::from(request.destination_size), u64::from(request.source_size), u64::from(options)],
+    );
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
             options = format_args!("{options:#x}"),
@@ -1341,34 +1355,32 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     Ok(())
 }
 
+static INFLATE_CACHE: OnceLock<Option<super::inflate_cache::Cache>> = OnceLock::new();
+
+fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let cache = INFLATE_CACHE.get_or_init(|| {
+        (std::env::var_os("MACBOX_DSTORAGE_INFLATE_CACHE").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+        .then(super::inflate_cache::Cache::new)
+    });
+    match cache {
+        Some(cache) => cache.decode(source, out, inflate_uncached),
+        None => inflate_uncached(source, out),
+    }
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required. Each worker thread keeps one `zlib_rs::Inflate`
-/// decoder and resets it per request (avoiding per-request decoder setup).
-fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+/// nothing says that is required. Each worker thread keeps one decoder's
+/// tables.
+fn inflate_uncached(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATER: std::cell::RefCell<Option<zlib_rs::Inflate>> = const { std::cell::RefCell::new(None) };
+        static INFLATER: std::cell::RefCell<Box<gdk_formats::inflate::Inflater>> = std::cell::RefCell::default();
     }
-    INFLATER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let decoder = match slot.as_mut() {
-            Some(d) => {
-                d.reset(true);
-                d
-            }
-            None => slot.insert(zlib_rs::Inflate::new(true, 15)),
-        };
-        match decoder.decompress(source, out, zlib_rs::InflateFlush::Finish) {
-            Ok(zlib_rs::Status::StreamEnd) => Ok(decoder.total_out() as usize),
-            Ok(status) => {
-                tracing::debug!(?status, "dstorage: zlib stream unfinished");
-                Err(INVALID_DATA)
-            }
-            Err(error) => {
-                tracing::debug!(?error, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
-        }
+    let done = INFLATER.with(|d| d.borrow_mut().decode(source, out));
+    done.map_err(|error| {
+        tracing::debug!(%error, "dstorage");
+        INVALID_DATA
     })
 }
 
@@ -1900,6 +1912,42 @@ mod tests {
         assert!(auto_submits(true, 0));
         assert!(auto_submits(true, 2));
         assert!(!auto_submits(true, AUTO_SUBMIT_DISABLED));
+    }
+
+    #[test]
+    fn a_full_queue_of_statuses_does_not_wait_for_a_nonexistent_read() {
+        let queue = new_queue(0);
+        let array = status_array(2);
+        // SAFETY: this test owns both COM objects until the thread joins.
+        let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+        {
+            let mut lanes = scheduler().unwrap().lock();
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.capacity = 2; // one usable entry
+            lane.auto_submit = false;
+        }
+        enqueue_status(queue, array, 0);
+        assert_eq!(result(array, 0), E_PENDING);
+
+        // A broken implementation would sleep on the scheduler indefinitely.
+        // Close just this test queue on timeout so the thread can still exit.
+        let (sent, received) = std::sync::mpsc::channel();
+        let (q, a) = (queue as usize, array as usize);
+        let worker = std::thread::spawn(move || {
+            enqueue_status(q as *mut c_void, a as *mut c_void, 1);
+            let _ = sent.send(());
+        });
+        let progressed = received.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+        if !progressed {
+            close_lane(id);
+        }
+        worker.join().unwrap();
+        assert!(progressed, "synchronous status completion already freed the slot");
+        assert_eq!(result(array, 0), S_OK);
+        assert_eq!(result(array, 1), E_PENDING);
+        void(queue, 0x30);
+        assert_eq!(result(array, 1), S_OK);
+        close_lane(id);
     }
 
     #[test]

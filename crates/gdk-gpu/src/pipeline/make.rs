@@ -45,6 +45,8 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// First recording-time lookup that actually saw a failed Metal render build.
+    reported_render_failure: AtomicBool,
     /// First title frame on which a draw waited for this pipeline (`u64::MAX`
     /// before any wait), so quiet-queue first-use waits do not repeat across
     /// frames for multi-second outlier shaders.
@@ -87,6 +89,7 @@ impl Pending {
             metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
+            reported_render_failure: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
         }
     }
@@ -371,7 +374,19 @@ pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeli
     if let Some((counts, start)) = trace {
         counts.pending_pipeline(start.elapsed());
     }
-    p.metal.get()?.as_ref()
+    // Pending and explicitly skipped pipelines have no published Metal result.
+    let result = p.metal.get()?;
+    if result.is_none() && p.graphics.is_some() {
+        super::metal::FAILED_RENDER_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+        if !p.reported_render_failure.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                key = %p.key,
+                presented = crate::queue::presented(),
+                "metal: first lookup of failed render pipeline"
+            );
+        }
+    }
+    result.as_ref()
 }
 
 /// Starts making `p` now, without waiting for it.

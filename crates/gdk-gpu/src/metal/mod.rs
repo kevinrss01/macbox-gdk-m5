@@ -10,10 +10,12 @@
 pub(crate) mod bridge;
 pub mod bvh_builder;
 pub(crate) mod format;
+pub(crate) mod feed;
 pub(crate) mod frame_trace;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
+pub(crate) mod record_first;
 pub(crate) mod rt;
 #[cfg(all(test, macbox_dxc_metal))]
 mod rt_bench;
@@ -56,6 +58,8 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Metal {
     bridge: Bridge,
     presenting: Mutex<Presenting>,
+    #[cfg(test)]
+    supports_command_tests: bool,
 }
 
 static METAL: OnceLock<Option<Metal>> = OnceLock::new();
@@ -139,6 +143,9 @@ fn test_hooks() -> u64 {
         if std::env::var_os("MACBOX_TEST_DISABLE_MSC").is_some() {
             bits |= 1 << 4;
         }
+        if std::env::var_os("MACBOX_TEST_FORCE_MTL4_CMD").is_some() {
+            bits |= 1 << 5;
+        }
         return bits;
     }
     #[cfg(not(test))]
@@ -182,6 +189,10 @@ fn make() -> Result<Metal, String> {
     if init.ok == 0 {
         return Err(bridge::text(&init.err));
     }
+    #[cfg(test)]
+    if init.test_hooks & (1 << 5) != 0 && init.host_flags & (1 << 2) == 0 {
+        return Err("test requested Metal 4 command encoding but the bridge did not enable it".into());
+    }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
     GPU_FAMILY.store(init.gpu_family, Ordering::Relaxed);
     crate::nmt_tex::init();
@@ -220,7 +231,12 @@ fn make() -> Result<Metal, String> {
         });
         tracing::info!("MACBOX_UNIX_WATCH: Unix-side SIGSEGV + direct mprotect fast-path active");
     }
-    Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
+    Ok(Metal {
+        bridge,
+        presenting: Mutex::new(Presenting::default()),
+        #[cfg(test)]
+        supports_command_tests: init.host_flags & (1 << 3) != 0,
+    })
 }
 
 struct UnixWatch {
@@ -1002,6 +1018,9 @@ impl Metal {
                     archive_misses_total = archive.misses,
                     submit_calls = sample.submit_calls,
                     submit_us = sample.submit_us,
+                    upload_full_us = sample.upload_full_us,
+                    upload_prep_us = sample.upload_prep_us,
+                    assisted_buckets = sample.assisted_buckets,
                     completed = self.completed(),
                     "metal frame trace"
                 );
@@ -1082,6 +1101,7 @@ impl Metal {
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
+                failed_render_lookups = crate::pipeline::metal::FAILED_RENDER_LOOKUPS.load(Ordering::Relaxed),
                 archive_hits = archive.hits,
                 archive_misses = archive.misses,
                 archive_shards = format_args!("{}+{}", archive.shards_loaded, archive.shards_written),

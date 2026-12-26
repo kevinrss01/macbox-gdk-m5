@@ -73,6 +73,36 @@ pub(crate) struct DepthTwin {
     pub(crate) newer: AtomicU8,
 }
 
+/// Whether a texture may still be named, kept past the texture itself so a
+/// cached view can tell without moving its reference count.
+#[derive(Default)]
+pub(crate) struct Life {
+    /// Last frame the texture was looked up or bound (`evict_unused` LRU).
+    last_used: AtomicU64,
+    /// Out of the texture maps, for one made anew.
+    evicted: AtomicBool,
+    dropped: AtomicBool,
+}
+
+impl Life {
+    #[inline]
+    pub(crate) fn usable(&self) -> bool {
+        !self.evicted.load(Ordering::Acquire) && !self.dropped.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drop_for_test(&self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn touch(&self, frame: u64) {
+        if self.last_used.load(Ordering::Relaxed) != frame {
+            self.last_used.store(frame, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A title texture memory on Metal.
 pub(crate) struct MetalTexture {
     pub(crate) handle: Handle,
@@ -121,9 +151,11 @@ pub(crate) struct MetalTexture {
     /// Currently queued in [`UNTRIED`] awaiting upload (deduplicates concurrent
     /// slot binds to the same streaming texture).
     queued_untried: AtomicBool,
+    /// Live descriptor-heap slots naming it, counted once a stripe of slots
+    /// (`crate::descriptor::metal`): 0 when none does.
     live_slots: AtomicUsize,
-    /// Last frame this texture was looked up or bound (`evict_unused` LRU).
-    last_used: AtomicU64,
+    /// What a cached view reads without a reference to the texture.
+    pub(crate) life: Arc<Life>,
     /// Estimated GPU memory footprint in bytes (for cache budgeting).
     est_bytes: u64,
     /// For a target, the bytes of title memory it takes from `memory`, by
@@ -180,9 +212,6 @@ pub(crate) struct MetalTexture {
     /// The frame the GPU last wrote it in, as a target or a copy's
     /// destination (`u64::MAX`: never).
     pub(crate) written: AtomicU64,
-    /// Set once removed from `TEXTURES` (evicted, forgotten, or replaced by a
-    /// remade texture) so cached descriptor entries never hand out stale handles.
-    evicted: AtomicBool,
     /// Same cache key, different texture. Distinct from releasing its memory.
     pub(crate) replaced: AtomicBool,
 }
@@ -214,6 +243,7 @@ const MAX_DEPTH_TWIN_POOL: usize = 64;
 
 impl Drop for MetalTexture {
     fn drop(&mut self) {
+        self.life.dropped.store(true, Ordering::Release);
         if self.follow && follow_trims(*self.held.get_mut()) {
             crate::follow_mip::sub(crate::follow_mip::C::Following, 1);
         }
@@ -290,7 +320,7 @@ pub(crate) fn forget_at(memory: u64) {
                 if m.get(&k).is_some_and(|t| t.target && t.live_slots.load(Ordering::Acquire) > 0) {
                     kept.push(k);
                 } else if let Some(t) = m.remove(&k) {
-                    t.evicted.store(true, Ordering::Release);
+                    t.life.evicted.store(true, Ordering::Release);
                     evicted.push(t);
                 }
             }
@@ -659,7 +689,7 @@ pub(crate) fn evict_unused(frame: u64) {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
             for (&k, t) in m {
-                let lu = t.last_used.load(Ordering::Relaxed);
+                let lu = t.life.last_used.load(Ordering::Relaxed);
                 let ls = t.live_slots.load(Ordering::Acquire);
                 if t.target {
                     if want_target {
@@ -742,10 +772,10 @@ pub(crate) fn evict_unused(frame: u64) {
                         };
                         !t.target
                             && t.live_slots.load(Ordering::Acquire) == 0
-                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= req
+                            && frame.saturating_sub(t.life.last_used.load(Ordering::Relaxed)) >= req
                     });
                     if ok && let Some(t) = m.remove(&k) {
-                        t.evicted.store(true, Ordering::Release);
+                        t.life.evicted.store(true, Ordering::Release);
                         by_remove.push((mem, k));
                         evicted.push(t);
                     }
@@ -816,12 +846,12 @@ pub(crate) fn evict_unused(frame: u64) {
                     // a previously unreferenced target may have acquired a live slot.
                     let ok = m.get(&k).is_some_and(|t| {
                         t.target
-                            && t.last_used.load(Ordering::Relaxed) == seen.last_used
+                            && t.life.last_used.load(Ordering::Relaxed) == seen.last_used
                             && t.written.load(Ordering::Relaxed) == seen.written
                             && t.live_slots.load(Ordering::Acquire) == seen.live_slots
                     });
                     if ok && let Some(t) = m.remove(&k) {
-                        t.evicted.store(true, Ordering::Release);
+                        t.life.evicted.store(true, Ordering::Release);
                         by_remove.push((mem, k));
                         evicted.push(t);
                     }
@@ -876,7 +906,7 @@ pub(crate) fn debug_stats() -> String {
                     t_unref_b += t.est_bytes;
                 }
                 let wr = t.written.load(Ordering::Relaxed);
-                let lu = t.last_used.load(Ordering::Relaxed);
+                let lu = t.life.last_used.load(Ordering::Relaxed);
                 let eff = if wr == u64::MAX { lu } else { lu.max(wr) };
                 if cur_frame.saturating_sub(eff) >= 60 {
                     t_cold_cnt += 1;
@@ -1344,12 +1374,11 @@ fn follow_gpu_written(t: &MetalTexture) {
 /// was written or went unwatched since its upload (while no slot viewed it,
 /// the frame's first pass passed it over), is uploaded before the next
 /// submission. Whether the slot waits for an upload ([`queue_upload`]).
-pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
-    let f = crate::frame::current();
-    if t.last_used.load(Ordering::Relaxed) != f {
-        t.last_used.store(f, Ordering::Relaxed);
+pub(crate) fn add_slot(t: &Arc<MetalTexture>, first: bool) -> bool {
+    t.life.touch(crate::frame::current());
+    if first {
+        t.live_slots.fetch_add(1, Ordering::Relaxed);
     }
-    t.live_slots.fetch_add(1, Ordering::Relaxed);
     if t.follow {
         t.note_named();
     }
@@ -1392,12 +1421,11 @@ pub(crate) fn queue_upload(t: &Arc<MetalTexture>) -> bool {
 }
 
 /// Records that a live descriptor-heap slot stopped viewing `t`.
-pub(crate) fn remove_slot(t: &MetalTexture) {
-    let f = crate::frame::current();
-    if t.last_used.load(Ordering::Relaxed) != f {
-        t.last_used.store(f, Ordering::Relaxed);
+pub(crate) fn remove_slot(t: &MetalTexture, last: bool) {
+    t.life.touch(crate::frame::current());
+    if last {
+        t.live_slots.fetch_sub(1, Ordering::Relaxed);
     }
-    t.live_slots.fetch_sub(1, Ordering::Relaxed);
 }
 
 enum UploadCmd {
@@ -1470,6 +1498,10 @@ impl PreparedUploads {
         }
     }
 
+    pub(crate) fn pinned_textures(&self) -> usize {
+        self.zc_textures.len()
+    }
+
     /// True if every zero-copy title-wrap pin captured during Phase 2 is still
     /// live in `memory::WRAPS`. Caller must hold `memory::BUILDING.read()`.
     pub(crate) fn zc_pins_valid(&self) -> bool {
@@ -1528,6 +1560,13 @@ impl PreparedUploads {
         }
         self.staging
     }
+}
+
+/// Optional staging of the first drain only. Keep the same GPU detile
+/// and dirty ranges while avoiding pins that would need a serial replay.
+pub(crate) fn stage_viewed() -> bool {
+    static STAGE: OnceLock<bool> = OnceLock::new();
+    *STAGE.get_or_init(|| std::env::var_os("MACBOX_METAL_STAGE_VIEWED").is_some_and(|v| v == "1"))
 }
 
 /// GPU compute-shader detiling (`MACBOX_METAL_GPU_DETILE`, on by default;
@@ -2050,7 +2089,7 @@ pub(crate) fn refresh_untried_prepared(frame: u64) -> PreparedUploads {
                     let all_wraps = super::memory::wrapped_spans_batch(&ranges);
                     for (dw, wraps) in slice.into_iter().zip(all_wraps) {
                         let before = cmds.len();
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps));
+                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps), true);
                         if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
                             zc_textures.push(dw.tex.clone());
                         }
@@ -2131,12 +2170,12 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
         let mut i = 0usize;
         while i < viewed.len() {
             let gpu_w = viewed[i].tex.gpu_written.load(Ordering::Relaxed);
-            let evicted = viewed[i].tex.evicted.load(Ordering::Relaxed);
+            let evicted = viewed[i].tex.life.evicted.load(Ordering::Relaxed);
             let live = viewed[i].tex.live_slots.load(Ordering::Relaxed);
             let dead = gpu_w
                 || evicted
                 || (live == 0
-                    && frame.saturating_sub(viewed[i].tex.last_used.load(Ordering::Relaxed)) >= detach_age);
+                    && frame.saturating_sub(viewed[i].tex.life.last_used.load(Ordering::Relaxed)) >= detach_age);
             if dead {
                 let entry = viewed.swap_remove(i);
                 let t = entry.tex;
@@ -2276,7 +2315,10 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
     }
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` or `BUILDING` locks held.
-    let t_detile = timed.then(std::time::Instant::now);
+    let trace = super::frame_trace::counters();
+    let t_detile = (timed || trace.is_some()).then(std::time::Instant::now);
+    let mut assisted_buckets = 0;
+    let direct = !stage_viewed();
     let out = if work.is_empty() {
         PreparedUploads::empty()
     } else if work.len() >= 2 {
@@ -2313,42 +2355,46 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
             buckets[best].push(&work[idx]);
             loads[best] = loads[best].saturating_add(weight);
         }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>, Vec<Arc<MetalTexture>>, u64)> = buckets
-            .into_par_iter()
-            .zip(loads.into_par_iter())
-            .map(|(slice, est_load)| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::with_hint(est_load);
-                let mut zc_textures = Vec::new();
-                let mut false_dirty = 0u64;
-                crate::watch::with_metal_physical_guard(|phys_map| {
-                    let ranges: Vec<(usize, usize)> = slice
-                        .iter()
-                        .map(|dw| {
-                            let (s, l) = dw.tex.tracked_span();
-                            if dw.tex.layout.as_ref().is_some_and(|lay| {
-                                crate::watch::in_metal_physical_map(phys_map, dw.tex.memory, lay.size as usize)
-                            }) {
-                                (s, s + l)
-                            } else {
-                                (0, 0)
-                            }
-                        })
-                        .collect();
-                    let all_wraps = super::memory::wrapped_spans_batch(&ranges);
-                    for (dw, wraps) in slice.into_iter().zip(all_wraps) {
-                        let before = cmds.len();
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps));
-                        if cmds.len() == before {
-                            false_dirty += 1;
-                        } else if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
-                            zc_textures.push(dw.tex.clone());
+        let helpers = crate::upload_assist::pool();
+        let encode = |slice: &[&DirtyWork], est_load: u64| {
+            let mut cmds = Vec::new();
+            let mut batch = StagingBatch::with_hint(est_load);
+            batch.flat_detile = helpers.is_some();
+            let mut zc_textures = Vec::new();
+            let mut false_dirty = 0u64;
+            crate::watch::with_metal_physical_guard(|phys_map| {
+                let ranges: Vec<(usize, usize)> = slice
+                    .iter()
+                    .map(|dw| {
+                        let (s, l) = dw.tex.tracked_span();
+                        if dw.tex.layout.as_ref().is_some_and(|lay| {
+                            crate::watch::in_metal_physical_map(phys_map, dw.tex.memory, lay.size as usize)
+                        }) {
+                            (s, s + l)
+                        } else {
+                            (0, 0)
                         }
+                    })
+                    .collect();
+                let all_wraps = super::memory::wrapped_spans_batch(&ranges);
+                for (&dw, wraps) in slice.iter().zip(all_wraps) {
+                    let before = cmds.len();
+                    dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps), direct);
+                    if cmds.len() == before {
+                        false_dirty += 1;
+                    } else if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
+                        zc_textures.push(dw.tex.clone());
                     }
-                });
-                (cmds, batch.finish(), zc_textures, false_dirty)
-            })
-            .collect();
+                }
+            });
+            (cmds, batch.finish(), zc_textures, false_dirty)
+        };
+        let results: Vec<_> = if let Some(pool) = helpers {
+            assisted_buckets = workers;
+            crate::upload_assist::run(pool, workers, |i| encode(&buckets[i], loads[i]))
+        } else {
+            buckets.into_par_iter().zip(loads.into_par_iter()).map(|(slice, load)| encode(&slice, load)).collect()
+        };
         let mut all_cmds = Vec::new();
         let mut stagings = Vec::new();
         let mut all_zc = Vec::new();
@@ -2374,7 +2420,7 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
         let mut false_dirty = 0u64;
         for dw in &work {
             let before = cmds.len();
-            dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
+            dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, None, None, direct);
             if cmds.len() == before {
                 false_dirty += 1;
             } else if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
@@ -2395,7 +2441,13 @@ pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
         }
     };
     if let Some(t0) = t_detile {
-        UP_DETILE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let elapsed = t0.elapsed();
+        if let Some(trace) = trace {
+            trace.upload_prep(elapsed, assisted_buckets);
+        }
+        if timed {
+            UP_DETILE_NS.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        }
     }
     out
 }
@@ -2663,8 +2715,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
             let f = crate::frame::current();
-            if t.last_used.load(Ordering::Relaxed) != f {
-                t.last_used.store(f, Ordering::Relaxed);
+            if t.life.last_used.load(Ordering::Relaxed) != f {
+                t.life.last_used.store(f, Ordering::Relaxed);
             }
             return Some(t.clone());
         }
@@ -2686,8 +2738,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
             let f = crate::frame::current();
-            if t.last_used.load(Ordering::Relaxed) != f {
-                t.last_used.store(f, Ordering::Relaxed);
+            if t.life.last_used.load(Ordering::Relaxed) != f {
+                t.life.last_used.store(f, Ordering::Relaxed);
             }
             return Some(t.clone());
         }
@@ -2704,7 +2756,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
                 Some(cur.saturating_sub(old.est_bytes))
             })
             .ok();
-        old.evicted.store(true, Ordering::Release);
+        old.life.evicted.store(true, Ordering::Release);
         old.replaced.store(true, Ordering::Release);
         REPLACEMENT_EPOCH.fetch_add(1, Ordering::Release);
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
@@ -2990,7 +3042,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         listed: AtomicBool::new(false),
         queued_untried: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
-        last_used: AtomicU64::new(crate::frame::current()),
+        life: Arc::new(Life { last_used: AtomicU64::new(crate::frame::current()), ..Life::default() }),
         est_bytes,
         title_bytes: if target {
             crate::resource::title_bytes(desc).unwrap_or(full_est_bytes)
@@ -3000,7 +3052,6 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         views: RwLock::new(HashMap::default()),
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
-        evicted: AtomicBool::new(false),
         replaced: AtomicBool::new(false),
     })
 }
@@ -3037,14 +3088,12 @@ fn dirty_page_run(a: usize, b: usize, page: usize, first_page: usize, num_pages:
 impl MetalTexture {
     #[inline]
     pub(crate) fn is_evicted(&self) -> bool {
-        self.evicted.load(Ordering::Acquire)
+        self.life.evicted.load(Ordering::Acquire)
     }
 
     #[inline]
     pub(crate) fn touch(&self, frame: u64) {
-        if self.last_used.load(Ordering::Relaxed) != frame {
-            self.last_used.store(frame, Ordering::Relaxed);
-        }
+        self.life.touch(frame);
     }
 
     /// Never LRU-evicted: GPU-produced contents exist only in the Metal texture,
@@ -3119,6 +3168,24 @@ fn tight_staging_pools() -> bool {
     *TIGHT.get_or_init(|| crate::switch::on("MACBOX_TIGHT_HEAPS"))
 }
 
+/// Keep compact texture heaps and the small-chunk budget, but let repeated
+/// large uploads share a bounded set of pre-faulted buffers if requested.
+fn large_staging_enabled() -> bool {
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REUSE.get_or_init(|| !tight_staging_pools() || crate::switch::on("MACBOX_METAL_REUSE_STAGING"))
+}
+
+fn large_staging_cap(tight: bool, roomy: bool) -> usize {
+    if !roomy {
+        MAX_POOLED_LARGE
+    } else if tight {
+        // One large buffer per helper, plus headroom for the submitter.
+        8
+    } else {
+        MAX_POOLED_LARGE_BIG
+    }
+}
+
 struct RawChunk {
     at: *mut u8,
     len: usize,
@@ -3153,7 +3220,7 @@ fn standard_staging_cap(working_set: u64, tight: bool, pressured: bool) -> usize
 fn free_chunks(len: usize) -> Option<&'static Mutex<Vec<RawChunk>>> {
     match len {
         CHUNK_BYTES => Some(&FREE_CHUNKS),
-        LARGE_CHUNK_BYTES if !tight_staging_pools() => Some(&FREE_LARGE),
+        LARGE_CHUNK_BYTES if large_staging_enabled() => Some(&FREE_LARGE),
         SMALL_CHUNK_BYTES => Some(&FREE_SMALL),
         _ => None,
     }
@@ -3167,8 +3234,10 @@ fn return_cap(len: usize) -> usize {
             let pressured = !tight && ws > STAGING_WORKING_SET_THRESHOLD && under_memory_pressure();
             standard_staging_cap(ws, tight, pressured)
         }
-        LARGE_CHUNK_BYTES if ws >= (24u64 << 30) && !under_memory_pressure() => MAX_POOLED_LARGE_BIG,
-        LARGE_CHUNK_BYTES => MAX_POOLED_LARGE,
+        LARGE_CHUNK_BYTES => large_staging_cap(
+            tight_staging_pools(),
+            ws >= (24u64 << 30) && !under_memory_pressure(),
+        ),
         SMALL_CHUNK_BYTES => MAX_POOLED_SMALL,
         _ => 0,
     }
@@ -3193,7 +3262,7 @@ impl StagingChunk {
     fn acquire(min_bytes: usize) -> Option<Self> {
         let size = if min_bytes <= CHUNK_BYTES {
             CHUNK_BYTES
-        } else if min_bytes <= LARGE_CHUNK_BYTES && !tight_staging_pools() {
+        } else if min_bytes <= LARGE_CHUNK_BYTES && large_staging_enabled() {
             LARGE_CHUNK_BYTES
         } else {
             min_bytes.next_multiple_of(1 << 16)
@@ -3261,6 +3330,9 @@ struct StagingBatch {
     done: Vec<StagingChunk>,
     current: Option<(StagingChunk, usize)>,
     prefer_large: bool,
+    // A caller-assisted batch is already parallel across textures. Do not
+    // enqueue nested row work on a busy pool under a physical mapping guard.
+    flat_detile: bool,
     pins: Vec<super::memory::Pins>,
 }
 
@@ -3272,7 +3344,8 @@ impl StagingBatch {
         Self {
             done: Vec::new(),
             current: None,
-            prefer_large: !tight_staging_pools() && est_bytes >= (4 << 20),
+            flat_detile: false,
+            prefer_large: large_staging_enabled() && est_bytes >= (4 << 20),
             pins: Vec::new(),
         }
     }
@@ -4048,15 +4121,14 @@ impl MetalTexture {
                         listed: AtomicBool::new(false),
                         queued_untried: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
-                        last_used: AtomicU64::new(0),
+                        life: Arc::default(),
                         est_bytes: 0,
                         // No title memory of its own (`memory` is 0).
                         title_bytes: 0,
                         views: RwLock::new(HashMap::default()),
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
-                        evicted: AtomicBool::new(false),
-                        replaced: AtomicBool::new(false),
+                                        replaced: AtomicBool::new(false),
                     }));
                 }
                 if reused < planes.len() {
@@ -4683,8 +4755,9 @@ impl MetalTexture {
         batch: &mut StagingBatch,
         phys_map: Option<&std::collections::BTreeMap<usize, usize>>,
         pre_wraps: Option<&[(usize, usize)]>,
+        direct: bool,
     ) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, phys_map, pre_wraps, true, false);
+        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, phys_map, pre_wraps, direct, false);
     }
 
     /// `all`: a copy source's pass (`refresh_now`), which for a texture
@@ -5394,7 +5467,7 @@ impl MetalTexture {
                 };
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
-                let detile_res = if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
+                let detile_res = if !batch.flat_detile && depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
                     // Align parallel bands to 16 rows so every band hits microtile detiling.
                     let band_rows = (info.height.div_ceil(4) + 15) & !15;
                     let chunk_bytes = band_rows as usize * row as usize;
@@ -5573,6 +5646,20 @@ pub(crate) fn test_live_finest(t: &MetalTexture) -> Option<u8> {
     t.live_finest()
 }
 
+/// Tests: the live count of `t`, and what the upload queues hold of it.
+#[cfg(test)]
+pub(crate) fn test_live_slots(t: &MetalTexture) -> usize {
+    t.live_slots.load(Ordering::Relaxed)
+}
+#[cfg(test)]
+pub(crate) fn test_queued(t: &Arc<MetalTexture>) -> bool {
+    UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| Arc::ptr_eq(u, t))
+}
+#[cfg(test)]
+pub(crate) fn test_listed(t: &Arc<MetalTexture>) -> usize {
+    NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|u| Arc::ptr_eq(u, t)).count()
+}
+
 /// Tests: `(followed, held, tracker)` levels of `t`.
 #[cfg(test)]
 pub(crate) fn test_levels(t: &MetalTexture) -> (u8, u8, u8) {
@@ -5650,6 +5737,21 @@ mod tests {
         assert_eq!(standard_staging_cap(threshold + 1, false, false) * CHUNK_BYTES, 64 << 20);
         assert_eq!(standard_staging_cap(threshold + 1, true, false), 8);
         assert_eq!(standard_staging_cap(threshold + 1, false, true), 16);
+    }
+
+    #[test]
+    fn large_staging_retention_falls_back_under_pressure() {
+        assert_eq!(large_staging_cap(false, true), MAX_POOLED_LARGE_BIG);
+        assert_eq!(large_staging_cap(true, true) * LARGE_CHUNK_BYTES, 128 << 20);
+        for tight in [true, false] {
+            assert_eq!(large_staging_cap(tight, false), MAX_POOLED_LARGE);
+        }
+        let enabled = !tight_staging_pools() || crate::switch::on("MACBOX_METAL_REUSE_STAGING");
+        assert_eq!(free_chunks(LARGE_CHUNK_BYTES).is_some(), enabled);
+        assert!(!StagingBatch::with_hint((4 << 20) - 1).prefer_large);
+        assert_eq!(StagingBatch::with_hint(4 << 20).prefer_large, enabled);
+        assert!(free_chunks(CHUNK_BYTES).is_some());
+        assert!(free_chunks(LARGE_CHUNK_BYTES + 65536).is_none());
     }
 
     #[test]
@@ -6093,7 +6195,7 @@ mod tests {
         assert!(tex.small_atlas());
         // As without fault tracking.
         tex.tracked_state.store(2, Ordering::Release);
-        add_slot(&tex);
+        add_slot(&tex, true);
         let count = |linear: &[u8], v: u8| linear.iter().filter(|&&b| b == v).count();
         let read_back = |stream: &mut Stream| -> Vec<u8> {
             // SAFETY: a fresh allocation of ours.
@@ -6133,7 +6235,7 @@ mod tests {
         let linear = read_back(&mut stream);
         drop(staging);
         assert_eq!(count(&linear, 0x33), PAGE, "the newly mapped page is uploaded");
-        remove_slot(&tex);
+        remove_slot(&tex, true);
         drop(tex);
         // SAFETY: ours, no longer used by the GPU.
         unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
@@ -6159,7 +6261,7 @@ mod tests {
         let texels = unsafe { std::slice::from_raw_parts_mut(mem, LEN) };
         texels.fill(0x11);
         let tex = Arc::new(make(mem as usize, &desc, 0, 0).expect("Metal texture"));
-        assert!(add_slot(&tex), "a slot viewing a copy never uploaded waits for its upload");
+        assert!(add_slot(&tex, true), "a slot viewing a copy never uploaded waits for its upload");
         let read_back = |stream: &mut Stream| -> Vec<u8> {
             // SAFETY: a fresh allocation of ours.
             let out = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
@@ -6181,10 +6283,10 @@ mod tests {
         assert_eq!(read_back(&mut stream), vec![0x11; LEN], "the frame's first pass uploads");
         drop(staging);
         assert_eq!(tex.tracked_state.load(Ordering::Relaxed), 1, "write-watched memory is tracked");
-        remove_slot(&tex);
-        assert!(!add_slot(&tex), "nor one viewing an unchanged copy");
+        remove_slot(&tex, true);
+        assert!(!add_slot(&tex, true), "nor one viewing an unchanged copy");
         for (value, unwatched) in [(0x22, false), (0x33, true)] {
-            remove_slot(&tex);
+            remove_slot(&tex, true);
             if unwatched {
                 drop(tex.take_tracked());
             }
@@ -6192,14 +6294,27 @@ mod tests {
                 let _writing = crate::watch::writing(mem as usize, LEN);
                 texels.fill(value);
             }
-            assert!(add_slot(&tex), "one viewing a copy whose memory changed does (unwatched: {unwatched})");
+            assert!(add_slot(&tex, true), "one viewing a copy whose memory changed does (unwatched: {unwatched})");
             let mut stream = Stream::default();
             let staging = refresh_untried(frame, &mut stream);
             assert_eq!(read_back(&mut stream), vec![value; LEN], "bound again in the same frame (unwatched: {unwatched})");
             drop(staging);
         }
+        // A second full pass in the frame, as after the one run ahead of it
+        // (`MACBOX_METAL_UPLOAD_AHEAD`): only what changed since the first.
+        for (value, changed) in [(0x44, true), (0x44, false), (0x55, true)] {
+            if changed {
+                let _writing = crate::watch::writing(mem as usize, LEN);
+                texels.fill(value);
+            }
+            let mut stream = Stream::default();
+            let staging = refresh_viewed(frame, &mut stream);
+            assert_eq!(stream.is_empty(), !changed, "a full pass uploads what changed ({value:#x}, {changed})");
+            assert_eq!(read_back(&mut stream), vec![value; LEN], "the last write is on the GPU ({value:#x}, {changed})");
+            drop(staging);
+        }
         assert_eq!(m.errors(), 0);
-        remove_slot(&tex);
+        remove_slot(&tex, true);
         NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !Arc::ptr_eq(t, &tex));
         VIEWED.write().unwrap_or_else(|e| e.into_inner()).retain(|e| !Arc::ptr_eq(&e.tex, &tex));
         drop(tex.take_tracked());
@@ -6531,8 +6646,17 @@ mod tests {
 
     #[test]
     fn zero_copy_fallback_reuploads_staged_after_concurrent_unwrap() {
+        check_tiled_upload(true);
+    }
+
+    #[test]
+    fn staged_first_pass_reads_the_same_tiled_bytes_without_pins() {
+        check_tiled_upload(false);
+    }
+
+    fn check_tiled_upload(direct: bool) {
         let Some(m) = super::super::metal() else {
-            println!("SKIPPED zero_copy_fallback_reuploads_staged_after_concurrent_unwrap: no Metal bridge");
+            println!("SKIPPED check_tiled_upload: no Metal bridge");
             return;
         };
         const PAGE: usize = 1 << 16;
@@ -6554,7 +6678,7 @@ mod tests {
         let (unmap_epoch, _) = super::super::memory::epochs();
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        tex.detile_dirty_inner(false, false, &[], &[], 2, &mut cmds, &mut batch, None, None, true, false);
+        tex.detile_dirty_inner(false, false, &[], &[], 2, &mut cmds, &mut batch, None, None, direct, false);
         let zc_textures = if cmds.iter().any(UploadCmd::is_zero_copy) { vec![tex.clone()] } else { Vec::new() };
         let mut prepared = PreparedUploads {
             unmap_epoch,
@@ -6562,16 +6686,24 @@ mod tests {
             staging: batch.finish().into_iter().collect(),
             zc_textures,
         };
-        if gpu_detile_enabled() {
+        if !direct {
+            assert_eq!(prepared.pinned_textures(), 0);
+            assert!(!prepared.cmds.is_empty());
+            assert!(prepared.staging.iter().all(|s| s._pins.is_empty()));
+            super::super::memory::unwrap(mem as usize, 0);
+            // Staging must have captured the data before the source is reused.
+            // SAFETY: this test owns the full committed page.
+            unsafe { mem.write_bytes(0, PAGE) };
+        } else if gpu_detile_enabled() {
             assert!(!prepared.zc_textures.is_empty(), "single-wrap texture should take zero-copy path");
             {
-                let _b = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                let _b = super::super::memory::BUILDING.read();
                 assert!(prepared.zc_pins_valid(), "pins must be valid before unwrap");
             }
             // Simulate concurrent title unwrap before `BUILDING.read()` in `upload_viewed`.
             super::super::memory::unwrap(mem as usize, 0);
             {
-                let _b = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                let _b = super::super::memory::BUILDING.read();
                 assert!(!prepared.zc_pins_valid(), "unwrap must invalidate zero-copy pins");
             }
             prepared.fallback_zero_copy_to_staged();
@@ -6579,7 +6711,7 @@ mod tests {
             assert!(prepared.cmds.iter().all(|c| !c.is_zero_copy()), "fallback must drop all zero-copy commands");
             assert!(prepared.staging.iter().all(|s| s._pins.is_empty()), "fallback must clear dead pins");
             {
-                let _b = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                let _b = super::super::memory::BUILDING.read();
                 assert!(prepared.zc_pins_valid(), "staged fallback must validate cleanly");
             }
         } else {
@@ -6964,7 +7096,7 @@ mod tests {
         let (t, mem) = followed(512, 4, 1);
         let mut a = NONE;
         view(&t, &mut a, 0, Path::Srv);
-        assert!(add_slot(&t), "a new texture's slot waits for its upload");
+        assert!(add_slot(&t, true), "a new texture's slot waits for its upload");
         let base = (1u64 << 40) + 1;
         drop(refresh_viewed(base, &mut Stream::default()));
         assert_eq!(levels(&t), (0, 0, 0));
@@ -6977,7 +7109,7 @@ mod tests {
         mem.write(a3, b3, 0x5c);
         drop(refresh_viewed(base + 3, &mut Stream::default()));
         assert_eq!(test_changed(&t, &before), [3], "the write to the new tracker is seen at the next scan");
-        remove_slot(&t);
+        remove_slot(&t, true);
         follow_done(&t);
     }
 
@@ -7054,9 +7186,9 @@ mod tests {
     fn creation(t: &Arc<MetalTexture>, level: u8) {
         let mut slot = NONE;
         view(t, &mut slot, level, Path::Srv);
-        assert!(add_slot(t), "the creation slot waits for an upload");
+        assert!(add_slot(t, true), "the creation slot waits for an upload");
         view(t, &mut slot, NONE, Path::Srv);
-        remove_slot(t);
+        remove_slot(t, true);
     }
 
     fn mid_frame_of(ts: &[&Arc<MetalTexture>], frame: u64) -> Vec<u32> {
@@ -7118,7 +7250,7 @@ mod tests {
             let age0 = fm::get(C::Named0);
             let mut b = NONE;
             view(&t, &mut b, 3, Path::Srv);
-            assert!(add_slot(&t), "{label}: the slot naming it waits for its upload");
+            assert!(add_slot(&t, true), "{label}: the slot naming it waits for its upload");
             assert_eq!(fm::get(C::Named), named, "{label}: counted at its upload, not at the naming");
             let changed = match drain {
                 0 => mid_frame_of(&[&t], SCAN + 2),
@@ -7131,7 +7263,7 @@ mod tests {
             assert_eq!(levels(&t), (3, 3, 3), "{label}");
             assert!(t.tried.load(Ordering::Relaxed) && !t.skipped_unuploaded());
             assert!(!queue_upload(&t), "{label}: nothing more to wait for");
-            remove_slot(&t);
+            remove_slot(&t, true);
             fm::force_skip(None);
             follow_done(&t);
         }
@@ -7149,11 +7281,11 @@ mod tests {
             let mut steps = vec![mid_frame_of(&[&t], SCAN)];
             let mut b = NONE;
             view(&t, &mut b, 3, Path::Srv);
-            add_slot(&t);
+            add_slot(&t, true);
             steps.push(mid_frame_of(&[&t], SCAN + 2));
             steps.push(full(&t, SWEEP + 8));
             assert_eq!(fm::get(C::Skip), skips, "never skipped");
-            remove_slot(&t);
+            remove_slot(&t, true);
             fm::force_skip(None);
             follow_done(&t);
             steps
