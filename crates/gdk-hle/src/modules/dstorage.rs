@@ -1197,8 +1197,9 @@ fn queue(this: QueueRef, command: Command) {
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
-        // Full with reads held for a Submit the title cannot make while it
-        // waits here: they go now, page lists as they are.
+        // A forced submit can complete statuses synchronously. In that case
+        // there may be no read left to wake a waiter. Check capacity again
+        // after submitting, and wait only if the queue is still full.
         if !lane.held.is_empty() {
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
@@ -1215,8 +1216,10 @@ fn queue(this: QueueRef, command: Command) {
             }
             let reads = lanes.submit(id);
             scheduler.wake(&lanes, reads);
+        } else {
+            // Only work already in flight can release a slot here.
+            lanes = scheduler.wait_finished(lanes);
         }
-        lanes = scheduler.wait_finished(lanes);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1292,6 +1295,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
+    }
+    if options & MEMORY_SOURCE != 0
+        && super::memory_extent::bytes(request.source as usize, request.source_size as usize, 1).is_none()
+    {
+        return Err(fail(E_INVALIDARG, "invalid source span"));
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
@@ -1537,15 +1545,21 @@ const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
-/// rest (GPU address = CPU address), so an address is written in place;
-/// physical pages are too when they are consecutive pages of one
-/// allocation, and otherwise go through a buffer.
+/// rest. A virtual destination receives only the completed prefix from
+/// the scratch buffer. Only that copy needs to hold the write guard.
 fn into_destination(
     request: &Request,
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    if len > request.destination_size as usize {
+        return Err(E_INVALIDARG);
+    }
+    let fill = |out: &mut [u8]| super::memory_extent::fill(out, len, INVALID_DATA, fill);
     if request.options & PAGE_DESTINATION == 0 {
+        if super::memory_extent::bytes(request.destination as usize, len, 1).is_none() {
+            return Err(E_INVALIDARG);
+        }
         // Perform disk I/O and zlib/BCPack decompression into a pooled user-mode
         // scratch buffer first so `kernel_will_write` (`watch::GUARDS` busy lock)
         // is only held across a microsecond RAM copy rather than slow I/O.
@@ -1567,6 +1581,9 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
+    if super::memory_extent::bytes(request.destination as usize, count, size_of::<usize>()).is_none() {
+        return Err(E_INVALIDARG);
+    }
     // The title's page list, copied: the title may still be filling it
     // (below), so each attempt is judged by the list it wrote through, not
     // by a later read of it.
@@ -1903,6 +1920,43 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_of_statuses_does_not_wait_for_a_nonexistent_read() {
+        let queue = new_queue(0);
+        let array = status_array(2);
+        // SAFETY: this test owns both COM objects until the thread joins.
+        let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+        {
+            let mut lanes = scheduler().unwrap().lock();
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.capacity = 2; // one usable entry
+            lane.auto_submit = false;
+        }
+        enqueue_status(queue, array, 0);
+        assert_eq!(result(array, 0), E_PENDING);
+
+        // A broken implementation would sleep on the scheduler indefinitely.
+        // Close just this test queue on timeout so the thread can still exit.
+        let (sent, received) = std::sync::mpsc::channel();
+        let (q, a) = (queue as usize, array as usize);
+        let worker = std::thread::spawn(move || {
+            enqueue_status(q as *mut c_void, a as *mut c_void, 1);
+            let _ = sent.send(());
+        });
+        let progressed = received.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+        if !progressed {
+            close_lane(id);
+        }
+        worker.join().unwrap();
+        assert!(progressed, "synchronous status completion already freed the slot");
+        assert_eq!(result(array, 0), S_OK);
+        assert_eq!(result(array, 1), E_PENDING);
+        void(queue, 0x30);
+        assert_eq!(result(array, 1), S_OK);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(release(array.cast::<Instance<StatusArray>>()), 0);
+    }
+
+    #[test]
     fn half_a_queue_submits_itself() {
         let (_dir, file) = file_with(&pattern(64));
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
@@ -2089,6 +2143,23 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    #[test]
+    fn destination_length_and_decoder_count_are_checked_before_a_copy() {
+        let mut target = [0x73u8; 16];
+        let source = [0u8; 8];
+        let r = request(MEMORY_SOURCE, target.as_mut_ptr().cast(), 8, source.as_ptr().cast(), 0, 8);
+        assert_eq!(into_destination(&r, 9, |_| unreachable!()), Err(E_INVALIDARG));
+        assert_eq!(into_destination(&r, 8, |_| Ok(9)), Err(INVALID_DATA));
+        assert_eq!(target, [0x73; 16]);
+        let short = into_destination(&r, 8, |out| {
+            out[..3].fill(42);
+            Ok(3)
+        });
+        assert_eq!(short, Ok(()));
+        assert_eq!(&target[..3], &[42; 3]);
+        assert_eq!(&target[3..], &[0x73; 13]);
     }
 
     #[test]

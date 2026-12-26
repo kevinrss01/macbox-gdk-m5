@@ -73,9 +73,66 @@ static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 word
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad, flags, drains, drain_empty, drain_ns; };
+static inline int reject_after_gpu_error(struct submit_args *a)
+{
+    if (!gpu_submission_blocked()) return 0;
+    a->drains = a->drain_empty = a->drain_ns = 0;
+    a->ok = 0;
+    a->bad = 0;
+    a->serial = 0xDEAD000200000000ull;
+    return 1;
+}
+
+// An invalid tail must not leave a partially encoded submission, or let a
+// valid prefix reach a stateful scaler or an intermediate commit. Validate
+// the record boundaries before touching either Metal backend. Operand
+// handles remain opaque here; each encoder still checks its own state.
+static inline int valid_command_extent(const u64 *record, u64 remaining)
+{
+    static const unsigned char sizes[] = {
+        [K_DISPATCH] = 12, [K_COPY] = 6, [K_FILL] = 5, [K_PASS] = 53,
+        [K_END_PASS] = 1, [K_RENDER_PIPELINE] = 3, [K_RASTER] = 8,
+        [K_BLEND_COLOR] = 3, [K_STENCIL_REF] = 3, [K_ARGS] = 6, [K_DRAW] = 6,
+        [K_DRAW_INDEXED] = 9, [K_DRAW_MESH] = 7, [K_UPLOAD] = 14,
+        [K_DOWNLOAD] = 14, [K_DRAW_GEOMETRY] = 11, [K_COPY_TEXTURE] = 16,
+        [K_INDIRECT] = 17, [K_SYNC_DEPTH] = 6, [K_CLEAR_UAV] = 8,
+        [K_SPATIAL_UPSCALE] = 7, [K_TEMPORAL_UPSCALE] = 16, [K_RESOLVE] = 7,
+        [K_FG_SNAPSHOT] = 8, [K_METALFX_INTERPOLATE] = 14, [K_DETILE_UPLOAD] = 14,
+        [K_SHADOW_SYNC] = 7, [K_DRAIN] = 2, [K_FG_PREUI] = 4,
+    };
+    const u64 kind = record[0] & 0xffff, n = (record[0] >> 16) & 0xffff;
+    if (!n || n > remaining || kind >= sizeof(sizes)) return 0;
+    if (sizes[kind]) return n == sizes[kind];
+    switch (kind) {
+    case K_BARRIER: return n <= 9;
+    case K_VIEWPORTS: return n >= 2 && record[1] <= 16 && n == 2 + 3 * record[1];
+    case K_SCISSORS: return n >= 2 && record[1] <= 16 && n == 2 + 2 * record[1];
+    case K_VERTEX_BUFFERS: return n >= 2 && record[1] <= 16 && n == 2 + 4 * record[1];
+    case K_EXPAND_RECTS_INDIRECT: return n >= 9 && record[6] <= 16 && n == 9 + record[6];
+    default: return 0;
+    }
+}
+
+static int validate_submit_stream(struct submit_args *a)
+{
+    const u64 *w = (const u64 *)(uintptr_t)a->stream;
+    for (u64 at = 0; at < a->words;) {
+        if (!w || !valid_command_extent(w + at, a->words - at)) {
+            a->drains = a->drain_empty = a->drain_ns = 0;
+            a->ok = 0;
+            a->bad = at;
+            a->serial = 0xDEAD000100000000ull | (w ? w[at] & 0xffffffull : 0);
+            return 0;
+        }
+        at += (w[at] >> 16) & 0xffff;
+    }
+    return 1;
+}
+
 #include "mtl4_cmd.h"
 static NTSTATUS submit(void *p)
 {
+    if (reject_after_gpu_error(p) || !validate_submit_stream(p)) return 0;
     pcore_promote_thread_once();
     if (mtl4_cmd_active()) return submit_mtl4((struct submit_args *)p);
     struct submit_args *a = p;
@@ -89,6 +146,10 @@ static NTSTATUS submit(void *p)
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         int locked = 1;
+        if (reject_after_gpu_error(a)) {
+            pthread_mutex_unlock(&submit_lock);
+            return 0;
+        }
         if (gpu_dead()) {
             u64 dser = ++last_serial;
             last_direct_serial = dser;

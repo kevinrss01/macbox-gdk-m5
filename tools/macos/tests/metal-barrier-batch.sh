@@ -80,4 +80,31 @@ int main(void)
 C
 } | "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -x c - -o "$tmp/check"
 "$tmp/check"
+
+# Compile the actual Metal 4 mode selection and visibility expressions
+# with distinct stand-in flag values. This only tests CPU-side policy.
+cmd="$root/metal-bridge-mtl4-cmd.sh"
+{
+    cat <<'C'
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+typedef unsigned MTL4VisibilityOptions;
+enum { MTL4VisibilityOptionDevice = 1, MTL4VisibilityOptionResourceAlias = 2 };
+C
+    sed -n '/^static int mtl4_sync_mode(void)$/,/^}$/p' "$cmd"
+    echo 'int main(int argc, char **argv) {'
+    sed -n '/^        const MTL4VisibilityOptions q_vis =/,/^        const MTL4VisibilityOptions bar_vis =/p' "$cmd"
+    cat <<'C'
+    assert(q_vis == 3 && bar_vis == 3);
+    assert(argc == 2 && mtl4_sync_mode() == atoi(argv[1]));
+    return 0;
+}
+C
+} | "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -x c - -o "$tmp/visibility"
+unset MACBOX_MTL4_SYNC_MODE
+"$tmp/visibility" 2
+MACBOX_MTL4_SYNC_MODE=fence "$tmp/visibility" 1
+MACBOX_MTL4_SYNC_MODE=queue "$tmp/visibility" 0
+MACBOX_MTL4_SYNC_MODE=both "$tmp/visibility" 2
 echo "metal-barrier-batch: ok"

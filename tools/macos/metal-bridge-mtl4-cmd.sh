@@ -31,7 +31,9 @@ static int mtl4_sync_mode(void)
             else if (strcmp(e, "both") == 0 || strcmp(e, "2") == 0) cached = 2;
             else cached = 1;
         } else {
-            cached = 1; // fence default
+            // A fence orders producers and consumers but cannot specify
+            // visibility through a second mapping of the same memory.
+            cached = 2;
         }
     }
     return cached;
@@ -119,6 +121,7 @@ static int mfx4_ensure_compiler(void) API_AVAILABLE(macos(26.0))
 static void mtl4_check_gpu_revoked(NSError *e) API_AVAILABLE(macos(26.0))
 {
     if (!e) return;
+    stop_gpu_submissions();
     if ([e.domain isEqualToString:MTL4CommandQueueErrorDomain]
         && e.code == MTL4CommandQueueErrorAccessRevoked
         && atomic_exchange(&gpu_revoked, 1) == 0) {
@@ -250,7 +253,7 @@ static int mtl4_cmd_ensure_init(void)
             if (ok) {
                 mtl4_cmd_inited = 1;
                 int sm = mtl4_sync_mode();
-                fprintf(stderr, "macbox_metal: Metal 4 native command encoding active (queues=%d, ring=%d, sync=%s)\n",
+                fprintf(stderr, "macbox_metal: Metal 4 native command encoding active (queues=%d, ring=%d, sync=%s) encoder_visibility=device+alias\n",
                         nq, MTL4_CMD_RING, sm == 0 ? "queue" : (sm == 2 ? "both" : "fence"));
             } else {
                 mtl4_cmd_failed = 1;
@@ -639,6 +642,10 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         int locked = 1;
+        if (reject_after_gpu_error(a)) {
+            pthread_mutex_unlock(&submit_lock);
+            return 0;
+        }
         if (gpu_dead()) {
             u64 dser = ++last_serial;
             last_direct_serial = dser;
@@ -658,8 +665,12 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         int sync_mode = mtl4_sync_mode();
         int use_qbar = (sync_mode != 1);
         int use_fence = (sync_mode != 0);
-        const MTL4VisibilityOptions bar_vis = MTL4VisibilityOptionDevice;
-        const MTL4VisibilityOptions q_vis = (MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias);
+        // A smaller buffer can overlap a page in a larger one. Ordering
+        // dispatches inside a single encoder must invalidate both virtual
+        // addresses just as crossing an encoder boundary does.
+        const MTL4VisibilityOptions q_vis =
+            MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias;
+        const MTL4VisibilityOptions bar_vis = q_vis;
         int mesh_war = mtl4_mesh_war_mode();
 
         static int serial_compute = -1;

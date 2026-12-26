@@ -140,7 +140,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_FWD_PROGRESS=0\|weak\|strong` | Compute pipeline `forwardProgressUsage` hint on macOS 27+ (`0`/unset leaves default, `weak`, `strong`). |
 | `MACBOX_METAL_CONTENTION_RELIEF=0\|none\|weak\|strong` | Compute pipeline `contentionRelief` hint on macOS 27+ (`0`/unset leaves default, `none`, `weak`, `strong`). |
 | `MACBOX_METAL4_CMD=0\|1` | Opt-in native Metal 4 command encoding (`MTL4CommandQueue`, reusable `MTL4CommandAllocator`/`MTL4CommandBuffer` ring, `MTL4ArgumentTable`, unified compute+blit `MTL4ComputeCommandEncoder`, `MTL4RenderCommandEncoder`, and inline `MTL4FXTemporalScaler`/`MTL4FXSpatialScaler`) on macOS 26+ (default `0`). |
-| `MACBOX_MTL4_SYNC_MODE=fence\|queue\|both` | Cross-encoder synchronization mode when `MACBOX_METAL4_CMD=1` (`fence` default, `queue`, or `both`). |
+| `MACBOX_MTL4_SYNC_MODE=fence\|queue\|both` | Cross-encoder synchronization when `MACBOX_METAL4_CMD=1`. The default `both` uses fences and queue barriers to retain visibility across overlapping mappings. |
 | `MACBOX_METAL_NO_CACHE=1` | Disable the MacBox Metal disk cache |
 | `MACBOX_METAL_SERIAL_COMPUTE=0\|direct\|pipeline\|1` | Compute encoder sync mode (default `0`: concurrent, only the title's barriers order dispatches; `direct`: also a barrier on direct compute pipeline switches; `pipeline`: a barrier on every compute pipeline switch; `1`: strict serial) |
 | `MACBOX_METAL_CONSERVATIVE=3\|5\|1` | Conservative rasterization emulation: a draw whose pipeline asks for it is repeated at sub-pixel viewport offsets, this many samples per axis (default `3`, half-pixel steps; `5`, quarter-pixel; `1` off). Metal has no conservative rasterization; without it, tile-resolution light binning drops lights from whole screen tiles |
@@ -178,7 +178,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_PAD_USB_RUMBLE=0` | Disable USB GIP (`0x09`) motor vibration output for third-party USB GIP controllers |
 | `MACBOX_ONE_PAD=1` | The title sees one pad that is always there, the keyboard's stand-in, fed by the keyboard, the mouse and every controller (the buttons of all; of each stick axis and trigger, the one pushed furthest), so keyboard and controller work at the same time (`./macbox.sh --one-pad`). Without it the stand-in is there only while no connected controller has reported input, and a title that keeps to the pad it started with can lose it when a controller comes on. The cost: the controllers are no longer pads of their own, so two controllers are one player; the title's rumble goes to every controller. The log says `one pad: the title sees one pad ...` when it is on. Default off |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
-| `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). Each change to the file starts its timing again, so a script can drive a running title without focusing its window. |
+| `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). By default each change restarts the script. |
+| `MACBOX_KEYS_APPEND=1` | Keep the current clock and held keys when new entries extend the entire previous script. An edit or truncation restarts the clock. |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 

@@ -59,6 +59,8 @@ pub(crate) struct ComputeHead {
 
 #[cfg(any(windows, test))]
 pub(crate) mod cadence;
+#[cfg(any(windows, test))]
+mod image_atomics;
 
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
@@ -242,6 +244,8 @@ pub(crate) struct Translated {
     /// load (`buffer_load_format_*` / `tbuffer_load_format_*`), which is the
     /// only path that can sample a shadowed typed-buffer SRV.
     pub(crate) reads_typed_buffer: bool,
+    /// Also apply this translation choice if a mesh/pixel pair is relinked.
+    pub(crate) locked_minmax: bool,
 }
 
 #[cfg(windows)]
@@ -503,21 +507,26 @@ fn translate(
     container: &[u8],
     options: Option<gdk_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let (host, cached) = match options {
-        Some(options) => crate::shader_cache::host_shader_with(container, options),
-        None => crate::shader_cache::host_shader_with(container, crate::runtime_options()),
+    let mut options = options.unwrap_or_else(crate::runtime_options);
+    let (used, reads_typed_buffer, fetched) = match resources(container) {
+        Ok(info) => info,
+        Err(e) => return (Err(e), false),
     };
-    (host.and_then(|host| with_resources(container, host)), cached)
+    let locked_minmax = fetched && !options.atomic_locks && crate::metal::on()
+        && std::env::var("MACBOX_ATOMIC_LOCKS").as_deref() != Ok("0");
+    if locked_minmax {
+        image_atomics::lock_options(&mut options);
+        tracing::debug!("metal: preserving the old value of a wide image min/max under locks");
+    }
+    let (host, cached) = crate::shader_cache::host_shader_with(container, options);
+    (host.map(|host| Translated { host, used, reads_typed_buffer, locked_minmax }), cached)
 }
 
 #[cfg(windows)]
-fn with_resources(
-    container: &[u8],
-    host: gdk_shader::emit::HostShader,
-) -> Result<Translated, String> {
+fn resources(container: &[u8]) -> Result<(Vec<gdk_shader::UsedResource>, bool, bool), String> {
     use gdk_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let (used, reads_typed_buffer) = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    Ok(match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => gdk_shader::native_programs(part.data)
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -528,22 +537,22 @@ fn with_resources(
                 )
             })
             .map(|p| {
-                let reads_typed = gdk_shader::gfx10::decode(&p.code)
+                let (reads_typed, fetched) = gdk_shader::gfx10::decode(&p.code)
                     .map(|insts| {
-                        insts.iter().any(|i| {
+                        let typed = insts.iter().any(|i| {
                             i.name().is_some_and(|n| {
                                 n.starts_with("buffer_load_format_")
                                     || n.starts_with("tbuffer_load_format_")
                             })
-                        })
+                        });
+                        (typed, insts.iter().any(image_atomics::fetches_wide_minmax))
                     })
-                    .unwrap_or(true);
-                (p.used, reads_typed)
+                    .unwrap_or((true, false));
+                (p.used, reads_typed, fetched)
             })
-            .unwrap_or((Vec::new(), false)),
-        None => (Vec::new(), false),
-    };
-    Ok(Translated { host, used, reads_typed_buffer })
+            .unwrap_or_default(),
+        None => Default::default(),
+    })
 }
 
 #[cfg(windows)]
@@ -673,7 +682,12 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::runtime_options();
+    let mut options = crate::runtime_options();
+    let locked_minmax = ms.translated()?.locked_minmax
+        || ps.and_then(Shader::translated).is_some_and(|p| p.locked_minmax);
+    if locked_minmax {
+        image_atomics::lock_options(&mut options);
+    }
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -708,6 +722,7 @@ pub(crate) fn translate_linked(
                 host: ms_host,
                 used: ms_used,
                 reads_typed_buffer: ms_reads_typed,
+                locked_minmax,
             });
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => {
@@ -716,6 +731,7 @@ pub(crate) fn translate_linked(
                         host,
                         used: pt.used.clone(),
                         reads_typed_buffer: pt.reads_typed_buffer,
+                        locked_minmax,
                     }))
                 }
                 _ => None,

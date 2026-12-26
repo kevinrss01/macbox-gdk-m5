@@ -79,6 +79,7 @@ fn host_shader(stage: &'static str, hw_stage: gdk_shader::HwStage, bytes: &[u8])
         },
         used: Vec::new(),
         reads_typed_buffer: false,
+        locked_minmax: false,
     }));
     shader
 }
